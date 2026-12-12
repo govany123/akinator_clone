@@ -3,10 +3,13 @@ import sqlite3
 import tkinter as tk
 from tkinter import ttk, messagebox
 
+from knowledge_review import record_audit_and_bump_kb
+
 DB_NAME = os.path.join(os.path.dirname(os.path.abspath(__file__)), "database.db")
 
 class AdminPanelWindow:
-    def __init__(self, parent):
+    def __init__(self, parent, db_path=DB_NAME):
+        self.db_path = db_path
         self.win = tk.Toplevel(parent)
         self.win.title("لوحة الأدمن - استكمال البيانات الناقصة")
         self.win.geometry("760x540")
@@ -184,7 +187,7 @@ class AdminPanelWindow:
         self.skip_btn.pack(pady=(5, 10))
 
     def load_incomplete_entities(self):
-        conn = sqlite3.connect(DB_NAME)
+        conn = sqlite3.connect(self.db_path)
         c = conn.cursor()
 
         c.execute("SELECT COUNT(*) FROM questions")
@@ -233,7 +236,7 @@ class AdminPanelWindow:
         self.load_missing_questions_for_entity(e_id)
 
     def load_missing_questions_for_entity(self, e_id):
-        conn = sqlite3.connect(DB_NAME)
+        conn = sqlite3.connect(self.db_path)
         c = conn.cursor()
         c.execute("""
             SELECT q.id, q.text
@@ -272,9 +275,13 @@ class AdminPanelWindow:
         if self.selected_entity_id is None or self.current_q_idx >= len(self.missing_questions):
             return
 
-        q_id, _ = self.missing_questions[self.current_q_idx]
-        conn = sqlite3.connect(DB_NAME)
+        q_id, q_text = self.missing_questions[self.current_q_idx]
+        conn = sqlite3.connect(self.db_path)
         c = conn.cursor()
+        old_row = c.execute(
+            "SELECT weight, count, state FROM weights WHERE entity_id = ? AND question_id = ?",
+            (self.selected_entity_id, q_id),
+        ).fetchone()
         state = "unknown" if float(weight_val) == 0.5 else "known"
         c.execute("""
             INSERT INTO weights (entity_id, question_id, weight, count, state)
@@ -282,6 +289,15 @@ class AdminPanelWindow:
             ON CONFLICT(entity_id, question_id) DO UPDATE SET
                 weight=excluded.weight, count=weights.count+1, state=excluded.state
         """, (self.selected_entity_id, q_id, weight_val, state))
+        record_audit_and_bump_kb(
+            conn,
+            action="admin_panel_save_weight",
+            target_type="weight",
+            target_id=f"{self.selected_entity_id}:{q_id}",
+            target_label=f"{self.selected_entity_name} | {q_text}",
+            old_value={"weight": float(old_row[0]), "count": int(old_row[1]), "state": str(old_row[2])} if old_row else None,
+            new_value={"weight": float(weight_val), "state": state},
+        )
         conn.commit()
         conn.close()
 
@@ -293,14 +309,27 @@ class AdminPanelWindow:
     def save_not_applicable(self):
         if self.selected_entity_id is None or self.current_q_idx >= len(self.missing_questions):
             return
-        q_id, _ = self.missing_questions[self.current_q_idx]
-        conn = sqlite3.connect(DB_NAME)
+        q_id, q_text = self.missing_questions[self.current_q_idx]
+        conn = sqlite3.connect(self.db_path)
+        old_row = conn.execute(
+            "SELECT weight, count, state FROM weights WHERE entity_id = ? AND question_id = ?",
+            (self.selected_entity_id, q_id),
+        ).fetchone()
         conn.execute("""
             INSERT INTO weights(entity_id, question_id, weight, count, state)
             VALUES (?, ?, 0.5, 1, 'not_applicable')
             ON CONFLICT(entity_id, question_id) DO UPDATE SET
                 weight=0.5, count=weights.count+1, state='not_applicable'
         """, (self.selected_entity_id, q_id))
+        record_audit_and_bump_kb(
+            conn,
+            action="admin_panel_set_na",
+            target_type="weight",
+            target_id=f"{self.selected_entity_id}:{q_id}",
+            target_label=f"{self.selected_entity_name} | {q_text}",
+            old_value={"weight": float(old_row[0]), "count": int(old_row[1]), "state": str(old_row[2])} if old_row else None,
+            new_value={"weight": 0.5, "state": "not_applicable"},
+        )
         conn.commit()
         conn.close()
         self.current_q_idx += 1

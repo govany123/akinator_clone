@@ -14,6 +14,7 @@ venv/
 
 # Temporary database dumps and backup files
 database_backup.db
+database_local_test.db
 database_before_v3_*.db
 *.db.bak
 *.bak

@@ -11,6 +11,10 @@ from pathlib import Path
 from typing import Any, Iterator, Sequence
 
 DEFAULT_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "database.db")
+DEFAULT_DESKTOP_TEST_DB_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "database_local_test.db",
+)
 _VALID_TX_MODES = frozenset({"DEFERRED", "IMMEDIATE", "EXCLUSIVE"})
 
 
@@ -250,3 +254,22 @@ def restore_verified_backup(backup_path: str, target_path: str) -> dict[str, Any
     finally:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
+
+
+def prepare_desktop_testing_db(
+    source_db_path: str = DEFAULT_DB_PATH,
+    target_db_path: str = DEFAULT_DESKTOP_TEST_DB_PATH,
+) -> str:
+    """Ensure an isolated V3-migrated local desktop testing DB without mutating source_db_path."""
+    abs_source = os.path.abspath(source_db_path)
+    abs_target = os.path.abspath(target_db_path)
+    if abs_source == abs_target:
+        raise ValueError("Desktop testing DB path must be separate from source database.db")
+
+    if not os.path.exists(abs_target):
+        create_verified_backup(abs_source, abs_target)
+
+    from migrations import apply_migrations
+
+    apply_migrations(abs_target)
+    return abs_target

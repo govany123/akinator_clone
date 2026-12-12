@@ -1,25 +1,37 @@
+import argparse
 import os
 import sqlite3
 import tkinter as tk
 from tkinter import ttk, messagebox
+from db import DEFAULT_DESKTOP_TEST_DB_PATH, prepare_desktop_testing_db
 from seed_data import init_db, DB_NAME
 from engine import AkinatorEngine
 from admin_panel import AdminPanelWindow
 from knowledge_review import KnowledgeReviewWindow
 
 
+def resolve_desktop_db_path(cli_db_path=None):
+    """Use an isolated V3-migrated local testing DB unless a path is explicitly provided."""
+    if cli_db_path:
+        return os.path.abspath(cli_db_path)
+    env_db = os.environ.get("AKINATOR_DESKTOP_DB")
+    if env_db:
+        return os.path.abspath(env_db)
+    if not os.path.exists(DB_NAME):
+        init_db()
+    return prepare_desktop_testing_db(DB_NAME, DEFAULT_DESKTOP_TEST_DB_PATH)
+
+
 class AkinatorGUI:
-    def __init__(self, root):
+    def __init__(self, root, db_path=None):
         self.root = root
         self.root.title("المارد الذكي - Akinator")
         self.root.geometry("580x700")
         self.root.resizable(False, False)
         self.root.configure(bg="#121212")
 
-        if not os.path.exists(DB_NAME):
-            init_db()
-
-        self.engine = AkinatorEngine()
+        self.db_path = os.path.abspath(db_path) if db_path else resolve_desktop_db_path()
+        self.engine = AkinatorEngine(self.db_path)
         self.step = 0
         self.max_questions = 35
         self.max_guesses = 3
@@ -75,7 +87,7 @@ class AkinatorGUI:
             padx=10,
             pady=5,
             cursor="hand2",
-            command=lambda: AdminPanelWindow(self.root)
+            command=lambda: AdminPanelWindow(self.root, db_path=self.db_path)
         )
         admin_btn.pack(side="left", padx=(6, 0))
 
@@ -83,7 +95,7 @@ class AkinatorGUI:
             top_bar, text="🧠 المراجعة", font=("Segoe UI", 9, "bold"),
             bg="#252538", fg="#FFD54F", activebackground="#FFD54F",
             activeforeground="#121212", bd=0, padx=10, pady=5, cursor="hand2",
-            command=lambda: KnowledgeReviewWindow(self.root)
+            command=lambda: KnowledgeReviewWindow(self.root, db_path=self.db_path)
         )
         review_btn.pack(side="left", padx=(6, 0))
 
@@ -344,7 +356,7 @@ class AkinatorGUI:
         old_engine = getattr(self, "engine", None)
         if old_engine is not None:
             old_engine.close()
-        self.engine = AkinatorEngine()
+        self.engine = AkinatorEngine(self.db_path)
         self.step = 0
         self.guesses_made = 0
         self.next_guess_step = 2
@@ -572,16 +584,17 @@ class AkinatorGUI:
 
             try:
                 new_e_id = self.engine.add_new_entity(new_name, new_desc)
-            except ValueError as exc:
+                if new_q:
+                    if not new_q.endswith("؟"):
+                        new_q += "؟"
+                    new_val = 1.0 if ans_var.get() == "yes" else 0.0
+                    wrong_val = 0.0 if ans_var.get() == "yes" else 1.0
+                    self.engine.add_distinguishing_question(
+                        new_e_id, last_wrong_id, new_q, new_val, wrong_val, target_is_proposal=True
+                    )
+            except (ValueError, RuntimeError) as exc:
                 messagebox.showwarning("تعذر إضافة الشخصية", str(exc), parent=dialog)
                 return
-
-            if new_q:
-                if not new_q.endswith("؟"):
-                    new_q += "؟"
-                new_val = 1.0 if ans_var.get() == "yes" else 0.0
-                wrong_val = 0.0 if ans_var.get() == "yes" else 1.0
-                self.engine.add_distinguishing_question(new_e_id, last_wrong_id, new_q, new_val, wrong_val)
 
             messagebox.showinfo("تمت الإضافة",
                 f"تم حفظ '{new_name}' وإرسال معلومات الجولة للمراجعة قبل اعتمادها.", parent=dialog)
@@ -607,7 +620,7 @@ class AkinatorGUI:
         viewer.geometry("580x560")
         viewer.configure(bg="#1E1E2E")
 
-        conn = sqlite3.connect(DB_NAME)
+        conn = sqlite3.connect(self.db_path)
         c = conn.cursor()
         c.execute("SELECT id, name, description FROM entities ORDER BY id")
         entities = c.fetchall()
@@ -766,6 +779,9 @@ class AkinatorGUI:
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Akinator Desktop Local Testing Tool")
+    parser.add_argument("--db", dest="db_path", default=None, help="Optional explicit SQLite DB path")
+    args = parser.parse_args()
     root = tk.Tk()
-    app = AkinatorGUI(root)
+    app = AkinatorGUI(root, db_path=args.db_path)
     root.mainloop()
