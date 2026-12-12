@@ -1,15 +1,16 @@
 """Stateless backend game session service with lazy 30-minute abandonment."""
 from __future__ import annotations
 
-import os
-import sqlite3
-import uuid
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
-from typing import Any
+import os
+from typing import Any, Callable
+import uuid
 
-from db import DEFAULT_DB_PATH, SQLiteDatabase, utc_now_iso
+from db import DEFAULT_DB_PATH, IntegrityConstraintError, utc_now_iso
 from engine import ANSWER_VALUES, KnowledgeBase, SessionEvaluator
 import proposal_service
+from repositories import UnitOfWork
 
 DEFAULT_MAX_QUESTIONS = 35
 DEFAULT_MAX_GUESSES = 3
@@ -37,6 +38,15 @@ class InvalidInputError(GameServiceError):
     """Raised when player-supplied input fails validation."""
 
 
+def _as_uow(uow_or_db: Any) -> UnitOfWork:
+    """Adapt legacy SQLiteDatabase or SqlClient callers to UnitOfWork without owning their connection."""
+    if isinstance(uow_or_db, UnitOfWork):
+        return uow_or_db
+    from sqlite_repositories import SQLiteUnitOfWork
+
+    return SQLiteUnitOfWork(uow_or_db)
+
+
 def _parse_utc_iso(ts: str) -> datetime:
     cleaned = ts.strip()
     if cleaned.endswith("Z"):
@@ -57,26 +67,29 @@ class KnowledgeBaseCache:
     def __init__(self) -> None:
         self._entries: dict[str, tuple[int, KnowledgeBase]] = {}
 
-    def get(self, db: SQLiteDatabase) -> KnowledgeBase:
-        key = os.path.abspath(db.db_path)
-        meta_row = db.fetchone("SELECT version FROM kb_meta WHERE id = 1")
-        version = int(meta_row[0]) if meta_row is not None else 1
+    def get(self, uow_or_db: Any) -> KnowledgeBase:
+        uow = _as_uow(uow_or_db)
+        key = uow.cache_key
+        version = uow.kb.get_kb_version()
         cached = self._entries.get(key)
         if cached is not None and cached[0] == version:
             return cached[1]
-        kb = KnowledgeBase.from_database(db, load_known_only=True)
+        snapshot = uow.kb.fetch_snapshot_data(load_known_only=True)
+        kb = KnowledgeBase.from_data(snapshot)
         self._entries[key] = (kb.kb_version, kb)
         return kb
 
-    def invalidate(self, db_path: str | None = None) -> None:
-        if db_path is None:
+    def invalidate(self, cache_key_or_path: str | None = None) -> None:
+        if cache_key_or_path is None:
             self._entries.clear()
-        else:
-            self._entries.pop(os.path.abspath(db_path), None)
+            return
+        self._entries.pop(cache_key_or_path, None)
+        if ":" not in cache_key_or_path or os.path.isabs(cache_key_or_path):
+            self._entries.pop(f"sqlite:{os.path.abspath(cache_key_or_path)}", None)
 
 
 def finalize_stale_sessions(
-    db: SQLiteDatabase,
+    uow_or_db: Any,
     *,
     now_iso: str | None = None,
     timeout_minutes: int = DEFAULT_INACTIVITY_TIMEOUT_MINUTES,
@@ -84,156 +97,66 @@ def finalize_stale_sessions(
     """Atomically finalize in_progress sessions older than timeout_minutes."""
     now_dt = _parse_utc_iso(now_iso) if now_iso else datetime.now(timezone.utc)
     cutoff_iso = _format_utc_iso(now_dt - timedelta(minutes=timeout_minutes))
-
-    def _run() -> int:
-        stale_rows = db.fetchall(
-            "SELECT id, last_activity_at FROM game_sessions "
-            "WHERE status = 'in_progress' AND last_activity_at < ?",
-            (cutoff_iso,),
-        )
-        for game_id, last_activity in stale_rows:
-            db.execute(
-                "UPDATE game_guesses SET outcome = 'abandoned', resolved_at = ? "
-                "WHERE game_id = ? AND outcome = 'pending'",
-                (last_activity, game_id),
-            )
-            db.execute(
-                "UPDATE game_sessions SET status = 'abandoned', ended_at = ? "
-                "WHERE id = ? AND status = 'in_progress'",
-                (last_activity, game_id),
-            )
-        return len(stale_rows)
-
-    if db._require_conn().in_transaction:
-        return _run()
-    with db.transaction("IMMEDIATE"):
-        return _run()
+    uow = _as_uow(uow_or_db)
+    tx_ctx = nullcontext(uow) if uow.in_transaction else uow.transaction("IMMEDIATE")
+    with tx_ctx:
+        return uow.sessions.finalize_stale_sessions(cutoff_iso=cutoff_iso)
 
 
 class GameService:
-    """Persistent, privacy-safe game lifecycle manager backed by Layer 1/2/3 separation."""
+    """Persistent, privacy-safe game lifecycle manager backed by UnitOfWork repositories."""
 
     def __init__(
         self,
         db_path: str = DEFAULT_DB_PATH,
         *,
+        uow_factory: Callable[[], UnitOfWork] | None = None,
         max_questions: int = DEFAULT_MAX_QUESTIONS,
         max_guesses: int = DEFAULT_MAX_GUESSES,
         inactivity_timeout_minutes: int = DEFAULT_INACTIVITY_TIMEOUT_MINUTES,
         kb_cache: KnowledgeBaseCache | None = None,
     ):
         self.db_path = os.path.abspath(db_path)
+        self._uow_factory = uow_factory
         self.max_questions = int(max_questions)
         self.max_guesses = int(max_guesses)
         self.inactivity_timeout_minutes = int(inactivity_timeout_minutes)
         self.kb_cache = kb_cache or KnowledgeBaseCache()
 
-    def _open_db(self) -> SQLiteDatabase:
-        return SQLiteDatabase(self.db_path)
+    def _open_uow(self) -> UnitOfWork:
+        if self._uow_factory is not None:
+            return self._uow_factory()
+        from sqlite_repositories import SQLiteUnitOfWork
+
+        return SQLiteUnitOfWork(self.db_path)
 
     @staticmethod
-    def _fetch_session(db: SQLiteDatabase, game_id: str) -> tuple[Any, ...]:
-        row = db.fetchone(
-            """
-            SELECT id, status, started_at, last_activity_at, ended_at,
-                   questions_count, guesses_count, wrong_guesses_count,
-                   final_guessed_entity_id, final_guessed_entity_name_snapshot,
-                   correct_entity_id, correct_entity_name_snapshot,
-                   submission_mode, kb_version, source_channel
-            FROM game_sessions
-            WHERE id = ?
-            """,
-            (game_id,),
-        )
-        if not row:
+    def _require_bundle(uow: UnitOfWork, game_id: str) -> dict[str, Any]:
+        bundle = uow.sessions.get_session_bundle(game_id)
+        if bundle is None:
             raise GameNotFoundError(f"Game session not found: {game_id}")
-        return row
+        return bundle
 
-    def _enforce_not_stale_in_tx(
+    def _check_and_abandon_if_stale_in_tx(
         self,
-        db: SQLiteDatabase,
-        session_row: tuple[Any, ...],
+        uow: UnitOfWork,
+        session: dict[str, Any],
         now_iso: str,
-    ) -> None:
-        game_id = str(session_row[0])
-        status = str(session_row[1])
-        last_activity = str(session_row[3])
+    ) -> bool:
+        """Abandon an expired session inside the current transaction and report whether it expired."""
+        status = str(session["status"])
+        last_activity = str(session["last_activity_at"])
         if status == "abandoned":
             raise SessionAbandonedError("Game session has already been abandoned")
         if status != "in_progress":
-            return
+            return False
 
         now_dt = _parse_utc_iso(now_iso)
         last_dt = _parse_utc_iso(last_activity)
         if now_dt - last_dt > timedelta(minutes=self.inactivity_timeout_minutes):
-            db.execute(
-                "UPDATE game_guesses SET outcome = 'abandoned', resolved_at = ? "
-                "WHERE game_id = ? AND outcome = 'pending'",
-                (last_activity, game_id),
-            )
-            db.execute(
-                "UPDATE game_sessions SET status = 'abandoned', ended_at = ? "
-                "WHERE id = ? AND status = 'in_progress'",
-                (last_activity, game_id),
-            )
-            raise SessionAbandonedError("Game session expired due to inactivity")
-
-    @staticmethod
-    def _load_active_answers(db: SQLiteDatabase, game_id: str) -> list[dict[str, Any]]:
-        rows = db.fetchall(
-            """
-            SELECT id, seq_no, question_id, question_text_snapshot, answer_value,
-                   entropy_before, entropy_after, top_prob_after, answered_at
-            FROM game_answers
-            WHERE game_id = ? AND is_undone = 0
-            ORDER BY seq_no ASC, id ASC
-            """,
-            (game_id,),
-        )
-        return [
-            {
-                "id": int(r[0]),
-                "seq_no": int(r[1]),
-                "question_id": int(r[2]) if r[2] is not None else None,
-                "question_text": str(r[3]),
-                "answer_value": float(r[4]),
-                "entropy_before": float(r[5]) if r[5] is not None else None,
-                "entropy_after": float(r[6]) if r[6] is not None else None,
-                "top_prob_after": float(r[7]) if r[7] is not None else None,
-                "answered_at": str(r[8]),
-            }
-            for r in rows
-        ]
-
-    @staticmethod
-    def _load_guesses(db: SQLiteDatabase, game_id: str) -> list[dict[str, Any]]:
-        rows = db.fetchall(
-            """
-            SELECT id, attempt_no, entity_id, entity_name_snapshot, entity_description_snapshot,
-                   confidence_score, margin_score, questions_asked_so_far, outcome,
-                   guessed_at, resolved_at
-            FROM game_guesses
-            WHERE game_id = ?
-            ORDER BY attempt_no ASC, id ASC
-            """,
-            (game_id,),
-        )
-        return [
-            {
-                "id": int(r[0]),
-                "attempt_no": int(r[1]),
-                "entity_id": int(r[2]) if r[2] is not None else None,
-                "entity_name": str(r[3]),
-                "entity_description": str(r[4] or ""),
-                "confidence_score": float(r[5]),
-                "margin_score": float(r[6]),
-                "questions_asked_so_far": int(r[7]),
-                "outcome": str(r[8]),
-                "guessed_at": str(r[9]),
-                "resolved_at": r[10],
-            }
-            for r in rows
-        ]
+            uow.sessions.abandon_session(str(session["id"]), ended_at=last_activity)
+            return True
+        return False
 
     @staticmethod
     def _replay_from_records(
@@ -267,16 +190,17 @@ class GameService:
 
     def _build_state_payload(
         self,
-        db: SQLiteDatabase,
         kb: KnowledgeBase,
-        session_row: tuple[Any, ...],
+        bundle: dict[str, Any],
     ) -> dict[str, Any]:
-        game_id = str(session_row[0])
-        status = str(session_row[1])
-        active_answers = self._load_active_answers(db, game_id)
-        guesses = self._load_guesses(db, game_id)
-        eval_state = self._replay_from_records(kb, active_answers, guesses)
+        session = bundle["session"]
+        game_id = str(session["id"])
+        status = str(session["status"])
+        active_answers = bundle["active_answers"]
+        guesses = bundle["guesses"]
+        submission = bundle["failed_submission"]
 
+        eval_state = self._replay_from_records(kb, active_answers, guesses)
         pending_guess = next((g for g in guesses if g["outcome"] == "pending"), None)
         wrong_guesses = [g for g in guesses if g["outcome"] == "wrong"]
         top_guess = SessionEvaluator.get_top_guess(kb, eval_state["probs"])
@@ -288,27 +212,6 @@ class GameService:
                 eval_state["probs"],
                 eval_state["asked_questions"],
             )
-
-        submission_row = db.fetchone(
-            "SELECT id, submission_type, existing_entity_id, existing_entity_name_snapshot, "
-            "proposed_name, proposed_description, distinguishing_question, created_at "
-            "FROM failed_guess_submissions WHERE game_id = ?",
-            (game_id,),
-        )
-        submission = (
-            {
-                "id": int(submission_row[0]),
-                "submission_type": str(submission_row[1]),
-                "existing_entity_id": int(submission_row[2]) if submission_row[2] is not None else None,
-                "existing_entity_name": submission_row[3],
-                "proposed_name": submission_row[4],
-                "proposed_description": submission_row[5],
-                "distinguishing_question": submission_row[6],
-                "created_at": str(submission_row[7]),
-            }
-            if submission_row
-            else None
-        )
 
         mode = status
         if status == "in_progress":
@@ -331,21 +234,21 @@ class GameService:
             "game_id": game_id,
             "status": status,
             "mode": mode,
-            "started_at": str(session_row[2]),
-            "last_activity_at": str(session_row[3]),
-            "ended_at": session_row[4],
-            "questions_count": int(session_row[5]),
+            "started_at": str(session["started_at"]),
+            "last_activity_at": str(session["last_activity_at"]),
+            "ended_at": session["ended_at"],
+            "questions_count": int(session["questions_count"]),
             "max_questions": self.max_questions,
-            "guesses_count": int(session_row[6]),
+            "guesses_count": int(session["guesses_count"]),
             "max_guesses": self.max_guesses,
-            "wrong_guesses_count": int(session_row[7]),
-            "final_guessed_entity_id": session_row[8],
-            "final_guessed_entity_name": session_row[9],
-            "correct_entity_id": session_row[10],
-            "correct_entity_name": session_row[11],
-            "submission_mode": str(session_row[12]),
-            "kb_version": int(session_row[13]),
-            "source_channel": str(session_row[14]),
+            "wrong_guesses_count": int(session["wrong_guesses_count"]),
+            "final_guessed_entity_id": session["final_guessed_entity_id"],
+            "final_guessed_entity_name": session["final_guessed_entity_name_snapshot"],
+            "correct_entity_id": session["correct_entity_id"],
+            "correct_entity_name": session["correct_entity_name_snapshot"],
+            "submission_mode": str(session["submission_mode"]),
+            "kb_version": int(session["kb_version"]),
+            "source_channel": str(session["source_channel"]),
             "top_confidence": round(top_conf, 6),
             "can_undo": can_undo,
             "current_question": {"id": next_q[0], "text": next_q[1]} if next_q else None,
@@ -368,34 +271,32 @@ class GameService:
         now = now_iso or utc_now_iso()
         game_id = str(uuid.uuid4())
 
-        with self._open_db() as db:
-            kb = self.kb_cache.get(db)
+        with self._open_uow() as uow:
+            kb = self.kb_cache.get(uow)
             if not kb.entities or not kb.questions:
                 raise SessionStateError("Knowledge base has no entities or questions")
 
-            with db.transaction("IMMEDIATE"):
-                db.execute(
-                    """
-                    INSERT INTO game_sessions (
-                        id, status, started_at, last_activity_at, kb_version, source_channel
-                    ) VALUES (?, 'in_progress', ?, ?, ?, ?)
-                    """,
-                    (game_id, now, now, kb.kb_version, source_channel),
+            with uow.transaction("IMMEDIATE"):
+                uow.sessions.create_session(
+                    game_id,
+                    started_at=now,
+                    kb_version=kb.kb_version,
+                    source_channel=source_channel,
                 )
-                session_row = self._fetch_session(db, game_id)
-            return self._build_state_payload(db, kb, session_row)
+                bundle = self._require_bundle(uow, game_id)
+            return self._build_state_payload(kb, bundle)
 
     def get_session_state(self, game_id: str, *, now_iso: str | None = None) -> dict[str, Any]:
         now = now_iso or utc_now_iso()
-        with self._open_db() as db:
+        with self._open_uow() as uow:
             finalize_stale_sessions(
-                db,
+                uow,
                 now_iso=now,
                 timeout_minutes=self.inactivity_timeout_minutes,
             )
-            kb = self.kb_cache.get(db)
-            session_row = self._fetch_session(db, game_id)
-            return self._build_state_payload(db, kb, session_row)
+            kb = self.kb_cache.get(uow)
+            bundle = self._require_bundle(uow, game_id)
+            return self._build_state_payload(kb, bundle)
 
     def submit_answer(
         self,
@@ -410,213 +311,192 @@ class GameService:
             raise InvalidInputError("answer_value must be one of 0, 0.25, 0.5, 0.75, 1")
         now = now_iso or utc_now_iso()
 
-        with self._open_db() as db:
-            kb = self.kb_cache.get(db)
-            if int(question_id) not in kb.q_index:
+        with self._open_uow() as uow:
+            kb = self.kb_cache.get(uow)
+            qid = int(question_id)
+            if qid not in kb.q_index:
                 raise InvalidInputError(f"Unknown question_id: {question_id}")
 
-            with db.transaction("IMMEDIATE"):
-                session_row = self._fetch_session(db, game_id)
-                self._enforce_not_stale_in_tx(db, session_row, now)
-                if session_row[1] != "in_progress":
-                    raise SessionStateError(f"Cannot answer question while session is '{session_row[1]}'")
-
-                guesses = self._load_guesses(db, game_id)
-                if any(g["outcome"] == "pending" for g in guesses):
-                    raise SessionStateError("Respond to the current guess before answering more questions")
-
-                active_answers = self._load_active_answers(db, game_id)
-                if any(a["question_id"] == int(question_id) for a in active_answers):
-                    raise SessionStateError("This question has already been answered in this session")
-
-                eval_before = self._replay_from_records(kb, active_answers, guesses)
-                step_result = SessionEvaluator.apply_answer(
-                    kb,
-                    eval_before["probs"],
-                    eval_before["rejected_entities"],
-                    int(question_id),
-                    val,
-                )
-
-                max_seq_row = db.fetchone(
-                    "SELECT COALESCE(MAX(seq_no), 0) FROM game_answers WHERE game_id = ?",
-                    (game_id,),
-                )
-                next_seq = int(max_seq_row[0]) + 1
-                q_text = kb.questions[kb.q_index[int(question_id)]][1]
-
-                try:
-                    db.execute(
-                        """
-                        INSERT INTO game_answers (
-                            game_id, seq_no, question_id, question_text_snapshot,
-                            answer_value, is_undone, entropy_before, entropy_after,
-                            top_prob_after, answered_at
-                        ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
-                        """,
-                        (
-                            game_id,
-                            next_seq,
-                            int(question_id),
-                            q_text,
-                            val,
-                            step_result["entropy_before"],
-                            step_result["entropy_after"],
-                            step_result["top_prob_after"],
-                            now,
-                        ),
-                    )
-                except sqlite3.IntegrityError as exc:
-                    raise SessionStateError("Duplicate active question answer") from exc
-
-                new_q_count = len(active_answers) + 1
-                asked = set(eval_before["asked_questions"]) | {int(question_id)}
-                answers_map = dict(eval_before["session_answers"])
-                answers_map[int(question_id)] = val
-                new_probs = step_result["probs"]
-
-                wrong_guesses = [g for g in guesses if g["outcome"] == "wrong"]
-                last_wrong_step = int(wrong_guesses[-1]["questions_asked_so_far"]) if wrong_guesses else 0
-                cooldown_ok = (not wrong_guesses) or (
-                    (new_q_count - last_wrong_step) >= GUESS_COOLDOWN_AFTER_WRONG
-                )
-
-                decision = SessionEvaluator.get_guess_decision(kb, new_probs, asked, answers_map)
-                next_q = SessionEvaluator.get_best_next_question(kb, new_probs, asked)
-                should_guess = (
-                    (decision["ready"] and cooldown_ok)
-                    or new_q_count >= self.max_questions
-                    or next_q is None
-                )
-
-                if should_guess:
-                    candidates = SessionEvaluator.get_top_candidates(kb, new_probs, n=2)
-                    if not candidates:
-                        db.execute(
-                            """
-                            UPDATE game_sessions
-                            SET status = 'lost', ended_at = ?, last_activity_at = ?,
-                                questions_count = ?
-                            WHERE id = ? AND status = 'in_progress'
-                            """,
-                            (now, now, new_q_count, game_id),
-                        )
-                    else:
-                        top = candidates[0]
-                        second_prob = candidates[1][3] if len(candidates) > 1 else 0.0
-                        margin = top[3] - second_prob
-                        max_att_row = db.fetchone(
-                            "SELECT COALESCE(MAX(attempt_no), 0) FROM game_guesses WHERE game_id = ?",
-                            (game_id,),
-                        )
-                        next_attempt = int(max_att_row[0]) + 1
-                        db.execute(
-                            """
-                            INSERT INTO game_guesses (
-                                game_id, attempt_no, entity_id, entity_name_snapshot,
-                                entity_description_snapshot, confidence_score, margin_score,
-                                questions_asked_so_far, outcome, guessed_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
-                            """,
-                            (
-                                game_id,
-                                next_attempt,
-                                top[0],
-                                top[1],
-                                top[2],
-                                top[3],
-                                margin,
-                                new_q_count,
-                                now,
-                            ),
-                        )
-                        cur = db.execute(
-                            """
-                            UPDATE game_sessions
-                            SET questions_count = ?, guesses_count = guesses_count + 1,
-                                last_activity_at = ?
-                            WHERE id = ? AND status = 'in_progress'
-                            """,
-                            (new_q_count, now, game_id),
-                        )
-                        if cur.rowcount != 1:
-                            raise SessionStateError("Session state changed concurrently")
+            abandoned_by_timeout = False
+            with uow.transaction("IMMEDIATE"):
+                bundle = self._require_bundle(uow, game_id)
+                session = bundle["session"]
+                if self._check_and_abandon_if_stale_in_tx(uow, session, now):
+                    abandoned_by_timeout = True
                 else:
-                    cur = db.execute(
-                        """
-                        UPDATE game_sessions
-                        SET questions_count = ?, last_activity_at = ?
-                        WHERE id = ? AND status = 'in_progress'
-                        """,
-                        (new_q_count, now, game_id),
-                    )
-                    if cur.rowcount != 1:
-                        raise SessionStateError("Session state changed concurrently")
+                    if session["status"] != "in_progress":
+                        raise SessionStateError(
+                            f"Cannot answer question while session is '{session['status']}'"
+                        )
 
-                updated_row = self._fetch_session(db, game_id)
-            return self._build_state_payload(db, kb, updated_row)
+                    guesses = bundle["guesses"]
+                    if any(g["outcome"] == "pending" for g in guesses):
+                        raise SessionStateError(
+                            "Respond to the current guess before answering more questions"
+                        )
+
+                    active_answers = bundle["active_answers"]
+                    if any(a["question_id"] == qid for a in active_answers):
+                        raise SessionStateError("This question has already been answered in this session")
+
+                    eval_before = self._replay_from_records(kb, active_answers, guesses)
+                    step_result = SessionEvaluator.apply_answer(
+                        kb,
+                        eval_before["probs"],
+                        eval_before["rejected_entities"],
+                        qid,
+                        val,
+                    )
+                    q_text = kb.questions[kb.q_index[qid]][1]
+
+                    try:
+                        uow.sessions.record_answer(
+                            game_id,
+                            question_id=qid,
+                            question_text_snapshot=q_text,
+                            answer_value=val,
+                            entropy_before=step_result["entropy_before"],
+                            entropy_after=step_result["entropy_after"],
+                            top_prob_after=step_result["top_prob_after"],
+                            answered_at=now,
+                        )
+                    except IntegrityConstraintError as exc:
+                        raise SessionStateError("Duplicate active question answer") from exc
+
+                    new_q_count = len(active_answers) + 1
+                    asked = set(eval_before["asked_questions"]) | {qid}
+                    answers_map = dict(eval_before["session_answers"])
+                    answers_map[qid] = val
+                    new_probs = step_result["probs"]
+
+                    wrong_guesses = [g for g in guesses if g["outcome"] == "wrong"]
+                    last_wrong_step = (
+                        int(wrong_guesses[-1]["questions_asked_so_far"]) if wrong_guesses else 0
+                    )
+                    cooldown_ok = (not wrong_guesses) or (
+                        (new_q_count - last_wrong_step) >= GUESS_COOLDOWN_AFTER_WRONG
+                    )
+
+                    decision = SessionEvaluator.get_guess_decision(kb, new_probs, asked, answers_map)
+                    next_q = SessionEvaluator.get_best_next_question(kb, new_probs, asked)
+                    should_guess = (
+                        (decision["ready"] and cooldown_ok)
+                        or new_q_count >= self.max_questions
+                        or next_q is None
+                    )
+
+                    if should_guess:
+                        candidates = SessionEvaluator.get_top_candidates(kb, new_probs, n=2)
+                        if not candidates:
+                            updated = uow.sessions.update_session(
+                                game_id,
+                                status="lost",
+                                ended_at=now,
+                                last_activity_at=now,
+                                questions_count=new_q_count,
+                                require_in_progress=True,
+                            )
+                            if not updated:
+                                raise SessionStateError("Session state changed concurrently")
+                        else:
+                            top = candidates[0]
+                            second_prob = candidates[1][3] if len(candidates) > 1 else 0.0
+                            margin = top[3] - second_prob
+                            uow.sessions.record_guess(
+                                game_id,
+                                entity_id=top[0],
+                                entity_name_snapshot=top[1],
+                                entity_description_snapshot=top[2],
+                                confidence_score=top[3],
+                                margin_score=margin,
+                                questions_asked_so_far=new_q_count,
+                                guessed_at=now,
+                            )
+                            updated = uow.sessions.update_session(
+                                game_id,
+                                last_activity_at=now,
+                                questions_count=new_q_count,
+                                guesses_delta=1,
+                                require_in_progress=True,
+                            )
+                            if not updated:
+                                raise SessionStateError("Session state changed concurrently")
+                    else:
+                        updated = uow.sessions.update_session(
+                            game_id,
+                            last_activity_at=now,
+                            questions_count=new_q_count,
+                            require_in_progress=True,
+                        )
+                        if not updated:
+                            raise SessionStateError("Session state changed concurrently")
+
+                    updated_bundle = self._require_bundle(uow, game_id)
+
+            if abandoned_by_timeout:
+                raise SessionAbandonedError("Game session expired due to inactivity")
+            return self._build_state_payload(kb, updated_bundle)
 
     def undo_last_step(self, game_id: str, *, now_iso: str | None = None) -> dict[str, Any]:
         now = now_iso or utc_now_iso()
-        with self._open_db() as db:
-            kb = self.kb_cache.get(db)
-            with db.transaction("IMMEDIATE"):
-                session_row = self._fetch_session(db, game_id)
-                self._enforce_not_stale_in_tx(db, session_row, now)
-                if session_row[1] != "in_progress":
-                    raise SessionStateError(f"Cannot undo while session is '{session_row[1]}'")
-
-                active_answers = self._load_active_answers(db, game_id)
-                guesses = self._load_guesses(db, game_id)
-                pending_guess = next((g for g in guesses if g["outcome"] == "pending"), None)
-
-                q_delta = 0
-                g_delta = 0
-                w_delta = 0
-
-                if pending_guess is not None:
-                    db.execute(
-                        "UPDATE game_guesses SET outcome = 'undone', resolved_at = ? WHERE id = ?",
-                        (now, pending_guess["id"]),
-                    )
-                    g_delta -= 1
-                    if active_answers and pending_guess["questions_asked_so_far"] == len(active_answers):
-                        db.execute(
-                            "UPDATE game_answers SET is_undone = 1 WHERE id = ?",
-                            (active_answers[-1]["id"],),
-                        )
-                        q_delta -= 1
+        with self._open_uow() as uow:
+            kb = self.kb_cache.get(uow)
+            abandoned_by_timeout = False
+            with uow.transaction("IMMEDIATE"):
+                bundle = self._require_bundle(uow, game_id)
+                session = bundle["session"]
+                if self._check_and_abandon_if_stale_in_tx(uow, session, now):
+                    abandoned_by_timeout = True
                 else:
-                    wrong_guesses = [g for g in guesses if g["outcome"] == "wrong"]
-                    if wrong_guesses and wrong_guesses[-1]["questions_asked_so_far"] == len(active_answers):
-                        db.execute(
-                            "UPDATE game_guesses SET outcome = 'undone', resolved_at = ? WHERE id = ?",
-                            (now, wrong_guesses[-1]["id"]),
+                    if session["status"] != "in_progress":
+                        raise SessionStateError(
+                            f"Cannot undo while session is '{session['status']}'"
                         )
-                        g_delta -= 1
-                        w_delta -= 1
-                    elif active_answers:
-                        db.execute(
-                            "UPDATE game_answers SET is_undone = 1 WHERE id = ?",
-                            (active_answers[-1]["id"],),
-                        )
-                        q_delta -= 1
-                    else:
-                        raise SessionStateError("Nothing to undo in this session")
 
-                db.execute(
-                    """
-                    UPDATE game_sessions
-                    SET questions_count = MAX(0, questions_count + ?),
-                        guesses_count = MAX(0, guesses_count + ?),
-                        wrong_guesses_count = MAX(0, wrong_guesses_count + ?),
-                        last_activity_at = ?
-                    WHERE id = ? AND status = 'in_progress'
-                    """,
-                    (q_delta, g_delta, w_delta, now, game_id),
-                )
-                updated_row = self._fetch_session(db, game_id)
-            return self._build_state_payload(db, kb, updated_row)
+                    active_answers = bundle["active_answers"]
+                    guesses = bundle["guesses"]
+                    pending_guess = next((g for g in guesses if g["outcome"] == "pending"), None)
+
+                    answer_id_to_undo: int | None = None
+                    guess_id_to_undo: int | None = None
+                    q_delta = 0
+                    g_delta = 0
+                    w_delta = 0
+
+                    if pending_guess is not None:
+                        guess_id_to_undo = int(pending_guess["id"])
+                        g_delta = -1
+                        if active_answers and pending_guess["questions_asked_so_far"] == len(active_answers):
+                            answer_id_to_undo = int(active_answers[-1]["id"])
+                            q_delta = -1
+                    else:
+                        wrong_guesses = [g for g in guesses if g["outcome"] == "wrong"]
+                        if wrong_guesses and wrong_guesses[-1]["questions_asked_so_far"] == len(
+                            active_answers
+                        ):
+                            guess_id_to_undo = int(wrong_guesses[-1]["id"])
+                            g_delta = -1
+                            w_delta = -1
+                        elif active_answers:
+                            answer_id_to_undo = int(active_answers[-1]["id"])
+                            q_delta = -1
+                        else:
+                            raise SessionStateError("Nothing to undo in this session")
+
+                    uow.sessions.apply_undo(
+                        game_id,
+                        answer_id_to_undo=answer_id_to_undo,
+                        guess_id_to_undo=guess_id_to_undo,
+                        q_delta=q_delta,
+                        g_delta=g_delta,
+                        w_delta=w_delta,
+                        now_iso=now,
+                    )
+                    updated_bundle = self._require_bundle(uow, game_id)
+
+            if abandoned_by_timeout:
+                raise SessionAbandonedError("Game session expired due to inactivity")
+            return self._build_state_payload(kb, updated_bundle)
 
     def respond_to_guess(
         self,
@@ -627,109 +507,100 @@ class GameService:
         now_iso: str | None = None,
     ) -> dict[str, Any]:
         now = now_iso or utc_now_iso()
-        with self._open_db() as db:
-            kb = self.kb_cache.get(db)
-            with db.transaction("IMMEDIATE"):
-                session_row = self._fetch_session(db, game_id)
-                self._enforce_not_stale_in_tx(db, session_row, now)
-                if session_row[1] != "in_progress":
-                    raise SessionStateError(f"Cannot respond to guess while session is '{session_row[1]}'")
-
-                guesses = self._load_guesses(db, game_id)
-                pending = next((g for g in guesses if g["outcome"] == "pending"), None)
-                if pending is None:
-                    raise SessionStateError("No pending guess to respond to")
-
-                active_answers = self._load_active_answers(db, game_id)
-
-                if is_correct:
-                    db.execute(
-                        "UPDATE game_guesses SET outcome = 'correct', resolved_at = ? WHERE id = ?",
-                        (now, pending["id"]),
-                    )
-                    db.execute(
-                        """
-                        UPDATE game_sessions
-                        SET status = 'won', ended_at = ?, last_activity_at = ?,
-                            final_guessed_entity_id = ?, final_guessed_entity_name_snapshot = ?,
-                            correct_entity_id = ?, correct_entity_name_snapshot = ?,
-                            submission_mode = 'confirmed_guess'
-                        WHERE id = ? AND status = 'in_progress'
-                        """,
-                        (
-                            now,
-                            now,
-                            pending["entity_id"],
-                            pending["entity_name"],
-                            pending["entity_id"],
-                            pending["entity_name"],
-                            game_id,
-                        ),
-                    )
-                    if pending["entity_id"] is not None:
-                        answers_map = {
-                            a["question_id"]: a["answer_value"]
-                            for a in active_answers
-                            if a["question_id"] is not None
-                        }
-                        proposal_service.propose_weights_from_answers(
-                            db,
-                            entity_id=pending["entity_id"],
-                            answers=answers_map,
-                            source="won_session",
-                            game_id=game_id,
-                            skip_matching_verified=True,
-                        )
+        with self._open_uow() as uow:
+            kb = self.kb_cache.get(uow)
+            abandoned_by_timeout = False
+            with uow.transaction("IMMEDIATE"):
+                bundle = self._require_bundle(uow, game_id)
+                session = bundle["session"]
+                if self._check_and_abandon_if_stale_in_tx(uow, session, now):
+                    abandoned_by_timeout = True
                 else:
-                    db.execute(
-                        "UPDATE game_guesses SET outcome = 'wrong', resolved_at = ? WHERE id = ?",
-                        (now, pending["id"]),
-                    )
-                    pending["outcome"] = "wrong"
-                    pending["resolved_at"] = now
-                    new_wrong_count = int(session_row[7]) + 1
-                    eval_after = self._replay_from_records(kb, active_answers, guesses)
-                    next_q = SessionEvaluator.get_best_next_question(
-                        kb,
-                        eval_after["probs"],
-                        eval_after["asked_questions"],
-                    )
-                    can_continue = (
-                        not end_now_on_wrong
-                        and new_wrong_count < self.max_guesses
-                        and len(active_answers) < self.max_questions
-                        and next_q is not None
-                    )
-                    if can_continue:
-                        db.execute(
-                            """
-                            UPDATE game_sessions
-                            SET wrong_guesses_count = ?, last_activity_at = ?
-                            WHERE id = ? AND status = 'in_progress'
-                            """,
-                            (new_wrong_count, now, game_id),
-                        )
-                    else:
-                        db.execute(
-                            """
-                            UPDATE game_sessions
-                            SET status = 'lost', ended_at = ?, last_activity_at = ?,
-                                wrong_guesses_count = ?,
-                                final_guessed_entity_id = ?, final_guessed_entity_name_snapshot = ?
-                            WHERE id = ? AND status = 'in_progress'
-                            """,
-                            (
-                                now,
-                                now,
-                                new_wrong_count,
-                                pending["entity_id"],
-                                pending["entity_name"],
-                                game_id,
-                            ),
+                    if session["status"] != "in_progress":
+                        raise SessionStateError(
+                            f"Cannot respond to guess while session is '{session['status']}'"
                         )
 
-                updated_row = self._fetch_session(db, game_id)
-            return self._build_state_payload(db, kb, updated_row)
+                    guesses = bundle["guesses"]
+                    pending = next((g for g in guesses if g["outcome"] == "pending"), None)
+                    if pending is None:
+                        raise SessionStateError("No pending guess to respond to")
+
+                    active_answers = bundle["active_answers"]
+
+                    if is_correct:
+                        uow.sessions.resolve_guess(
+                            int(pending["id"]), outcome="correct", resolved_at=now
+                        )
+                        uow.sessions.update_session(
+                            game_id,
+                            status="won",
+                            ended_at=now,
+                            last_activity_at=now,
+                            final_guessed_entity_id=pending["entity_id"],
+                            final_guessed_entity_name=pending["entity_name"],
+                            correct_entity_id=pending["entity_id"],
+                            correct_entity_name=pending["entity_name"],
+                            submission_mode="confirmed_guess",
+                            require_in_progress=True,
+                        )
+                        if pending["entity_id"] is not None:
+                            answers_map = {
+                                a["question_id"]: a["answer_value"]
+                                for a in active_answers
+                                if a["question_id"] is not None
+                            }
+                            proposal_service.propose_weights_from_answers(
+                                uow,
+                                entity_id=pending["entity_id"],
+                                answers=answers_map,
+                                source="won_session",
+                                game_id=game_id,
+                                skip_matching_verified=True,
+                            )
+                    else:
+                        uow.sessions.resolve_guess(
+                            int(pending["id"]), outcome="wrong", resolved_at=now
+                        )
+                        pending["outcome"] = "wrong"
+                        pending["resolved_at"] = now
+                        new_wrong_count = int(session["wrong_guesses_count"]) + 1
+                        eval_after = self._replay_from_records(kb, active_answers, guesses)
+                        next_q = SessionEvaluator.get_best_next_question(
+                            kb,
+                            eval_after["probs"],
+                            eval_after["asked_questions"],
+                        )
+                        can_continue = (
+                            not end_now_on_wrong
+                            and new_wrong_count < self.max_guesses
+                            and len(active_answers) < self.max_questions
+                            and next_q is not None
+                        )
+                        if can_continue:
+                            uow.sessions.update_session(
+                                game_id,
+                                last_activity_at=now,
+                                wrong_guesses_count=new_wrong_count,
+                                require_in_progress=True,
+                            )
+                        else:
+                            uow.sessions.update_session(
+                                game_id,
+                                status="lost",
+                                ended_at=now,
+                                last_activity_at=now,
+                                wrong_guesses_count=new_wrong_count,
+                                final_guessed_entity_id=pending["entity_id"],
+                                final_guessed_entity_name=pending["entity_name"],
+                                require_in_progress=True,
+                            )
+
+                    updated_bundle = self._require_bundle(uow, game_id)
+
+            if abandoned_by_timeout:
+                raise SessionAbandonedError("Game session expired due to inactivity")
+            return self._build_state_payload(kb, updated_bundle)
 
     def submit_failed_guess(
         self,
@@ -748,25 +619,27 @@ class GameService:
             raise InvalidInputError("submission_type must be 'existing_entity' or 'new_entity'")
         now = now_iso or utc_now_iso()
 
-        with self._open_db() as db:
-            kb = self.kb_cache.get(db)
-            with db.transaction("IMMEDIATE"):
-                session_row = self._fetch_session(db, game_id)
-                if session_row[1] == "abandoned":
+        with self._open_uow() as uow:
+            kb = self.kb_cache.get(uow)
+            with uow.transaction("IMMEDIATE"):
+                bundle = self._require_bundle(uow, game_id)
+                session = bundle["session"]
+                if session["status"] == "abandoned":
                     raise SessionAbandonedError("Cannot submit feedback for an abandoned session")
-                if session_row[1] != "lost":
-                    raise SessionStateError("Failed-guess submission is only allowed after a lost round")
-
-                if db.fetchone("SELECT 1 FROM failed_guess_submissions WHERE game_id = ?", (game_id,)):
+                if session["status"] != "lost":
+                    raise SessionStateError(
+                        "Failed-guess submission is only allowed after a lost round"
+                    )
+                if bundle["failed_submission"] is not None:
                     raise SessionStateError("Feedback has already been submitted for this round")
 
-                guesses = self._load_guesses(db, game_id)
+                guesses = bundle["guesses"]
                 wrong_guesses = [g for g in guesses if g["outcome"] == "wrong"]
                 last_wrong = wrong_guesses[-1] if wrong_guesses else (guesses[-1] if guesses else None)
                 last_wrong_id = last_wrong["entity_id"] if last_wrong else None
                 last_wrong_name = last_wrong["entity_name"] if last_wrong else None
 
-                active_answers = self._load_active_answers(db, game_id)
+                active_answers = bundle["active_answers"]
                 answers_map = {
                     a["question_id"]: a["answer_value"]
                     for a in active_answers
@@ -780,52 +653,50 @@ class GameService:
                         )
                     for ans in (target_answer, wrong_answer):
                         if float(ans) not in (0.0, 0.25, 0.75, 1.0):
-                            raise InvalidInputError("Distinguishing answers must be 0, 0.25, 0.75, or 1")
+                            raise InvalidInputError(
+                                "Distinguishing answers must be 0, 0.25, 0.75, or 1"
+                            )
 
                 if submission_type == "existing_entity":
                     if existing_entity_id is None:
                         raise InvalidInputError("existing_entity_id is required")
-                    ent_row = db.fetchone(
-                        "SELECT id, name FROM entities WHERE id = ?",
-                        (int(existing_entity_id),),
-                    )
-                    if not ent_row:
-                        raise InvalidInputError(f"Selected entity does not exist: {existing_entity_id}")
-                    e_id, e_name = int(ent_row[0]), str(ent_row[1])
+                    ent = uow.kb.get_entity(int(existing_entity_id))
+                    if not ent:
+                        raise InvalidInputError(
+                            f"Selected entity does not exist: {existing_entity_id}"
+                        )
+                    e_id, e_name = int(ent["id"]), str(ent["name"])
 
-                    cur = db.execute(
-                        """
-                        INSERT INTO failed_guess_submissions (
-                            game_id, submission_type, existing_entity_id, existing_entity_name_snapshot,
-                            distinguishing_question, distinguishing_answer_for_target,
-                            distinguishing_answer_for_wrong, last_wrong_entity_id,
-                            last_wrong_entity_name_snapshot, created_at
-                        ) VALUES (?, 'existing_entity', ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
+                    try:
+                        sub_id = uow.sessions.record_failed_submission(
                             game_id,
-                            e_id,
-                            e_name,
-                            cleaned_dq,
-                            float(target_answer) if cleaned_dq else None,
-                            float(wrong_answer) if cleaned_dq else None,
-                            last_wrong_id,
-                            last_wrong_name,
-                            now,
-                        ),
-                    )
-                    sub_id = int(cur.lastrowid)
-                    db.execute(
-                        """
-                        UPDATE game_sessions
-                        SET correct_entity_id = ?, correct_entity_name_snapshot = ?,
-                            submission_mode = 'selected_existing'
-                        WHERE id = ?
-                        """,
-                        (e_id, e_name, game_id),
+                            payload={
+                                "submission_type": "existing_entity",
+                                "existing_entity_id": e_id,
+                                "existing_entity_name_snapshot": e_name,
+                                "distinguishing_question": cleaned_dq,
+                                "distinguishing_answer_for_target": float(target_answer)
+                                if cleaned_dq
+                                else None,
+                                "distinguishing_answer_for_wrong": float(wrong_answer)
+                                if cleaned_dq
+                                else None,
+                                "last_wrong_entity_id": last_wrong_id,
+                                "last_wrong_entity_name_snapshot": last_wrong_name,
+                                "created_at": now,
+                            },
+                        )
+                    except IntegrityConstraintError as exc:
+                        raise SessionStateError("Feedback has already been submitted for this round") from exc
+
+                    uow.sessions.update_session(
+                        game_id,
+                        correct_entity_id=e_id,
+                        correct_entity_name=e_name,
+                        submission_mode="selected_existing",
                     )
                     proposal_service.propose_weights_from_answers(
-                        db,
+                        uow,
                         entity_id=e_id,
                         answers=answers_map,
                         source="failed_existing_session",
@@ -835,7 +706,7 @@ class GameService:
                     )
                     if cleaned_dq:
                         proposal_service.create_question_proposal(
-                            db,
+                            uow,
                             question_text=cleaned_dq,
                             target_entity_id=e_id,
                             wrong_entity_id=last_wrong_id,
@@ -852,32 +723,32 @@ class GameService:
                     cleaned_desc = " ".join((proposed_description or "").strip().split())
                     norm_name = proposal_service.normalize_text(cleaned_name)
 
-                    cur = db.execute(
-                        """
-                        INSERT INTO failed_guess_submissions (
-                            game_id, submission_type, proposed_name, proposed_normalized_name,
-                            proposed_description, distinguishing_question,
-                            distinguishing_answer_for_target, distinguishing_answer_for_wrong,
-                            last_wrong_entity_id, last_wrong_entity_name_snapshot, created_at
-                        ) VALUES (?, 'new_entity', ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
+                    try:
+                        sub_id = uow.sessions.record_failed_submission(
                             game_id,
-                            cleaned_name,
-                            norm_name,
-                            cleaned_desc,
-                            cleaned_dq,
-                            float(target_answer) if cleaned_dq else None,
-                            float(wrong_answer) if cleaned_dq else None,
-                            last_wrong_id,
-                            last_wrong_name,
-                            now,
-                        ),
-                    )
-                    sub_id = int(cur.lastrowid)
+                            payload={
+                                "submission_type": "new_entity",
+                                "proposed_name": cleaned_name,
+                                "proposed_normalized_name": norm_name,
+                                "proposed_description": cleaned_desc,
+                                "distinguishing_question": cleaned_dq,
+                                "distinguishing_answer_for_target": float(target_answer)
+                                if cleaned_dq
+                                else None,
+                                "distinguishing_answer_for_wrong": float(wrong_answer)
+                                if cleaned_dq
+                                else None,
+                                "last_wrong_entity_id": last_wrong_id,
+                                "last_wrong_entity_name_snapshot": last_wrong_name,
+                                "created_at": now,
+                            },
+                        )
+                    except IntegrityConstraintError as exc:
+                        raise SessionStateError("Feedback has already been submitted for this round") from exc
+
                     try:
                         ep_res = proposal_service.create_entity_proposal(
-                            db,
+                            uow,
                             name=cleaned_name,
                             description=cleaned_desc,
                             answers=answers_map,
@@ -888,18 +759,15 @@ class GameService:
                     except ValueError as exc:
                         raise InvalidInputError(str(exc)) from exc
 
-                    db.execute(
-                        """
-                        UPDATE game_sessions
-                        SET correct_entity_id = NULL, correct_entity_name_snapshot = ?,
-                            submission_mode = 'suggested_new'
-                        WHERE id = ?
-                        """,
-                        (cleaned_name, game_id),
+                    uow.sessions.update_session(
+                        game_id,
+                        correct_entity_id=None,
+                        correct_entity_name=cleaned_name,
+                        submission_mode="suggested_new",
                     )
                     if cleaned_dq:
                         proposal_service.create_question_proposal(
-                            db,
+                            uow,
                             question_text=cleaned_dq,
                             target_entity_proposal_id=ep_res["entity_proposal_id"],
                             wrong_entity_id=last_wrong_id,
@@ -910,51 +778,20 @@ class GameService:
                             source="distinguishing_question",
                         )
 
-                updated_row = self._fetch_session(db, game_id)
-            return self._build_state_payload(db, kb, updated_row)
+                updated_bundle = self._require_bundle(uow, game_id)
+            return self._build_state_payload(kb, updated_bundle)
 
     def abandon_session(self, game_id: str, *, now_iso: str | None = None) -> dict[str, Any]:
         now = now_iso or utc_now_iso()
-        with self._open_db() as db:
-            kb = self.kb_cache.get(db)
-            with db.transaction("IMMEDIATE"):
-                session_row = self._fetch_session(db, game_id)
-                if session_row[1] == "in_progress":
-                    db.execute(
-                        "UPDATE game_guesses SET outcome = 'abandoned', resolved_at = ? "
-                        "WHERE game_id = ? AND outcome = 'pending'",
-                        (now, game_id),
-                    )
-                    db.execute(
-                        "UPDATE game_sessions SET status = 'abandoned', ended_at = ?, last_activity_at = ? "
-                        "WHERE id = ? AND status = 'in_progress'",
-                        (now, now, game_id),
-                    )
-                updated_row = self._fetch_session(db, game_id)
-            return self._build_state_payload(db, kb, updated_row)
+        with self._open_uow() as uow:
+            kb = self.kb_cache.get(uow)
+            with uow.transaction("IMMEDIATE"):
+                bundle = self._require_bundle(uow, game_id)
+                if bundle["session"]["status"] == "in_progress":
+                    uow.sessions.abandon_session(game_id, ended_at=now, last_activity_at=now)
+                updated_bundle = self._require_bundle(uow, game_id)
+            return self._build_state_payload(kb, updated_bundle)
 
     def search_verified_entities(self, query: str = "", limit: int = 20) -> list[dict[str, Any]]:
-        cleaned = (query or "").strip()
-        capped_limit = max(1, min(int(limit), 100))
-        with self._open_db() as db:
-            if not cleaned:
-                rows = db.fetchall(
-                    "SELECT id, name, COALESCE(description, '') FROM entities ORDER BY name ASC LIMIT ?",
-                    (capped_limit,),
-                )
-            else:
-                pattern = f"%{cleaned}%"
-                rows = db.fetchall(
-                    """
-                    SELECT id, name, COALESCE(description, '')
-                    FROM entities
-                    WHERE name LIKE ? OR COALESCE(description, '') LIKE ?
-                    ORDER BY CASE WHEN lower(name) LIKE lower(?) THEN 0 ELSE 1 END, name ASC
-                    LIMIT ?
-                    """,
-                    (pattern, pattern, f"{cleaned}%", capped_limit),
-                )
-            return [
-                {"id": int(r[0]), "name": str(r[1]), "description": str(r[2])}
-                for r in rows
-            ]
+        with self._open_uow() as uow:
+            return uow.kb.search_entities(query=query, limit=limit)

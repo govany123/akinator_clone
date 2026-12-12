@@ -1,10 +1,11 @@
-"""Backend Layer-2 proposal service (strictly isolated from Layer-3 verified KB)."""
+"""Backend Layer-2 proposal service (repository-backed, zero Layer-3 writes)."""
 from __future__ import annotations
 
 from contextlib import nullcontext
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
-from db import SQLiteDatabase, utc_now_iso
+from db import DEFAULT_DB_PATH, utc_now_iso
+from repositories import UnitOfWork
 
 KNOWN_ANSWER_VALUES = (0.0, 0.25, 0.75, 1.0)
 ALL_ANSWER_VALUES = (0.0, 0.25, 0.5, 0.75, 1.0)
@@ -18,9 +19,17 @@ def normalize_text(text: str) -> str:
     return " ".join((text or "").strip().split()).lower()
 
 
-def _tx_context(db: SQLiteDatabase):
-    conn = db._require_conn()
-    return nullcontext(db) if conn.in_transaction else db.transaction("IMMEDIATE")
+def _as_uow(uow_or_db: Any) -> UnitOfWork:
+    """Adapt legacy SQLiteDatabase or SqlClient callers to UnitOfWork without owning their connection."""
+    if isinstance(uow_or_db, UnitOfWork):
+        return uow_or_db
+    from sqlite_repositories import SQLiteUnitOfWork
+
+    return SQLiteUnitOfWork(uow_or_db)
+
+
+def _tx_context(uow: UnitOfWork):
+    return nullcontext(uow) if uow.in_transaction else uow.transaction("IMMEDIATE")
 
 
 def _validate_known_answer(value: float, label: str = "answer") -> float:
@@ -31,7 +40,7 @@ def _validate_known_answer(value: float, label: str = "answer") -> float:
 
 
 def _resolve_entity_target(
-    db: SQLiteDatabase,
+    uow: UnitOfWork,
     entity_id: int | None,
     entity_proposal_id: int | None,
 ) -> tuple[int | None, int | None, str]:
@@ -41,19 +50,19 @@ def _resolve_entity_target(
         raise ValueError("Either entity_id or entity_proposal_id is required")
 
     if entity_id is not None:
-        row = db.fetchone("SELECT name FROM entities WHERE id = ?", (int(entity_id),))
-        if not row:
+        ent = uow.kb.get_entity(int(entity_id))
+        if not ent:
             raise ValueError(f"Verified entity not found: {entity_id}")
-        return int(entity_id), None, str(row[0])
+        return int(entity_id), None, str(ent["name"])
 
-    row = db.fetchone("SELECT name FROM entity_proposals WHERE id = ?", (int(entity_proposal_id),))
-    if not row:
+    prop = uow.proposals.get_entity_proposal(int(entity_proposal_id))  # type: ignore[arg-type]
+    if not prop:
         raise ValueError(f"Entity proposal not found: {entity_proposal_id}")
-    return None, int(entity_proposal_id), str(row[0])
+    return None, int(entity_proposal_id), str(prop["name"])
 
 
 def _resolve_question_target(
-    db: SQLiteDatabase,
+    uow: UnitOfWork,
     question_id: int | None,
     question_proposal_id: int | None,
 ) -> tuple[int | None, int | None, str]:
@@ -63,114 +72,19 @@ def _resolve_question_target(
         raise ValueError("Either question_id or question_proposal_id is required")
 
     if question_id is not None:
-        row = db.fetchone("SELECT text FROM questions WHERE id = ?", (int(question_id),))
-        if not row:
+        q = uow.kb.get_question(int(question_id))
+        if not q:
             raise ValueError(f"Verified question not found: {question_id}")
-        return int(question_id), None, str(row[0])
+        return int(question_id), None, str(q["text"])
 
-    row = db.fetchone("SELECT text FROM question_proposals WHERE id = ?", (int(question_proposal_id),))
-    if not row:
+    prop = uow.proposals.get_question_proposal(int(question_proposal_id))  # type: ignore[arg-type]
+    if not prop:
         raise ValueError(f"Question proposal not found: {question_proposal_id}")
-    return None, int(question_proposal_id), str(row[0])
-
-
-def _proposal_exists_for_context(
-    db: SQLiteDatabase,
-    *,
-    entity_id: int | None,
-    entity_proposal_id: int | None,
-    question_id: int | None,
-    question_proposal_id: int | None,
-    proposed_weight: float,
-    game_id: str | None,
-    session_id: str | None,
-) -> bool:
-    clauses = ["proposed_weight = ?"]
-    params: list[Any] = [proposed_weight]
-
-    if entity_id is not None:
-        clauses.append("entity_id = ?")
-        params.append(entity_id)
-    else:
-        clauses.append("entity_proposal_id = ?")
-        params.append(entity_proposal_id)
-
-    if question_id is not None:
-        clauses.append("question_id = ?")
-        params.append(question_id)
-    else:
-        clauses.append("question_proposal_id = ?")
-        params.append(question_proposal_id)
-
-    if game_id is not None:
-        clauses.append("game_id = ?")
-        params.append(game_id)
-    elif session_id is not None:
-        clauses.append("session_id = ?")
-        params.append(session_id)
-    else:
-        return False
-
-    sql = f"SELECT 1 FROM knowledge_proposals WHERE {' AND '.join(clauses)} LIMIT 1"
-    return db.fetchone(sql, tuple(params)) is not None
-
-
-def _insert_weight_proposal(
-    db: SQLiteDatabase,
-    *,
-    entity_id: int | None,
-    entity_proposal_id: int | None,
-    entity_name_snapshot: str,
-    question_id: int | None,
-    question_proposal_id: int | None,
-    question_text_snapshot: str,
-    proposed_weight: float,
-    source: str,
-    game_id: str | None,
-    session_id: str | None,
-    submission_id: int | None,
-    created_at: str,
-) -> bool:
-    if _proposal_exists_for_context(
-        db,
-        entity_id=entity_id,
-        entity_proposal_id=entity_proposal_id,
-        question_id=question_id,
-        question_proposal_id=question_proposal_id,
-        proposed_weight=proposed_weight,
-        game_id=game_id,
-        session_id=session_id,
-    ):
-        return False
-
-    db.execute(
-        """
-        INSERT INTO knowledge_proposals (
-            entity_id, entity_proposal_id, entity_name_snapshot,
-            question_id, question_proposal_id, question_text_snapshot,
-            proposed_weight, status, source, session_id, game_id, submission_id, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)
-        """,
-        (
-            entity_id,
-            entity_proposal_id,
-            entity_name_snapshot,
-            question_id,
-            question_proposal_id,
-            question_text_snapshot,
-            proposed_weight,
-            source,
-            session_id,
-            game_id,
-            submission_id,
-            created_at,
-        ),
-    )
-    return True
+    return None, int(question_proposal_id), str(prop["text"])
 
 
 def propose_weights_from_answers(
-    db: SQLiteDatabase,
+    uow_or_db: UnitOfWork | Any,
     *,
     entity_id: int | None = None,
     entity_proposal_id: int | None = None,
@@ -182,9 +96,10 @@ def propose_weights_from_answers(
     skip_matching_verified: bool = True,
 ) -> int:
     """Queue Layer-2 weight proposals from session answers; never writes Layer-3 weights."""
-    with _tx_context(db):
+    uow = _as_uow(uow_or_db)
+    with _tx_context(uow):
         resolved_e_id, resolved_ep_id, entity_name = _resolve_entity_target(
-            db, entity_id, entity_proposal_id
+            uow, entity_id, entity_proposal_id
         )
         now = utc_now_iso()
         created = 0
@@ -196,23 +111,19 @@ def propose_weights_from_answers(
             if answer_val == 0.5:
                 continue
 
-            q_id, _, q_text = _resolve_question_target(db, int(raw_qid), None)
+            q_id, _, q_text = _resolve_question_target(uow, int(raw_qid), None)
 
             if resolved_e_id is not None and skip_matching_verified:
-                existing_weight = db.fetchone(
-                    "SELECT weight, state FROM weights WHERE entity_id = ? AND question_id = ?",
-                    (resolved_e_id, q_id),
-                )
+                existing_weight = uow.kb.get_weight(resolved_e_id, q_id)  # type: ignore[arg-type]
                 if (
                     existing_weight
-                    and existing_weight[1] == "known"
-                    and existing_weight[0] is not None
-                    and abs(float(existing_weight[0]) - answer_val) < 0.25
+                    and existing_weight["state"] == "known"
+                    and existing_weight["weight"] is not None
+                    and abs(float(existing_weight["weight"]) - answer_val) < 0.25
                 ):
                     continue
 
-            if _insert_weight_proposal(
-                db,
+            if uow.proposals.insert_weight_proposal_if_new(
                 entity_id=resolved_e_id,
                 entity_proposal_id=resolved_ep_id,
                 entity_name_snapshot=entity_name,
@@ -232,7 +143,7 @@ def propose_weights_from_answers(
 
 
 def create_entity_proposal(
-    db: SQLiteDatabase,
+    uow_or_db: UnitOfWork | Any,
     *,
     name: str,
     description: str = "",
@@ -254,35 +165,26 @@ def create_entity_proposal(
         raise ValueError(f"Description must be at most {MAX_ENTITY_DESC_LEN} characters")
 
     norm_name = normalize_text(cleaned_name)
+    uow = _as_uow(uow_or_db)
 
-    with _tx_context(db):
-        existing_rows = db.fetchall(
-            "SELECT id, name FROM entities WHERE lower(trim(name)) = lower(trim(?))",
-            (cleaned_name,),
-        )
-        if existing_rows:
+    with _tx_context(uow):
+        if uow.kb.find_entity_by_name(norm_name) is not None:
             raise ValueError("This entity already exists. Select it from the existing candidates instead.")
 
-        # Also catch whitespace-variant duplicates against verified entities
-        for _, existing_name in db.fetchall("SELECT id, name FROM entities"):
-            if normalize_text(str(existing_name)) == norm_name:
-                raise ValueError("This entity already exists. Select it from the existing candidates instead.")
-
         now = utc_now_iso()
-        cur = db.execute(
-            """
-            INSERT INTO entity_proposals (
-                name, normalized_name, description, status, first_game_id, submission_id, created_at
-            ) VALUES (?, ?, ?, 'pending', ?, ?, ?)
-            """,
-            (cleaned_name, norm_name, cleaned_desc, game_id, submission_id, now),
+        ep_id = uow.proposals.create_entity_proposal(
+            name=cleaned_name,
+            normalized_name=norm_name,
+            description=cleaned_desc,
+            first_game_id=game_id,
+            submission_id=submission_id,
+            created_at=now,
         )
-        ep_id = int(cur.lastrowid)
 
         proposals_created = 0
         if answers:
             proposals_created = propose_weights_from_answers(
-                db,
+                uow,
                 entity_proposal_id=ep_id,
                 answers=answers,
                 source=source,
@@ -296,7 +198,7 @@ def create_entity_proposal(
 
 
 def create_question_proposal(
-    db: SQLiteDatabase,
+    uow_or_db: UnitOfWork | Any,
     *,
     question_text: str,
     target_entity_id: int | None = None,
@@ -322,35 +224,28 @@ def create_question_proposal(
         wrong_answer = _validate_known_answer(wrong_answer, "wrong_answer")
 
     norm_q = normalize_text(cleaned_q)
+    uow = _as_uow(uow_or_db)
 
-    with _tx_context(db):
-        existing_q_id: int | None = None
+    with _tx_context(uow):
+        existing = uow.kb.find_question_by_text(norm_q)
+        existing_q_id: int | None = int(existing["id"]) if existing else None
         qp_id: int | None = None
-        q_snapshot = cleaned_q
-
-        for qid, qtext in db.fetchall("SELECT id, text FROM questions"):
-            if normalize_text(str(qtext)) == norm_q:
-                existing_q_id = int(qid)
-                q_snapshot = str(qtext)
-                break
+        q_snapshot = str(existing["text"]) if existing else cleaned_q
 
         now = utc_now_iso()
         if existing_q_id is None:
-            cur = db.execute(
-                """
-                INSERT INTO question_proposals (
-                    text, normalized_text, status, first_game_id, submission_id, created_at
-                ) VALUES (?, ?, 'pending', ?, ?, ?)
-                """,
-                (cleaned_q, norm_q, game_id, submission_id, now),
+            qp_id = uow.proposals.create_question_proposal(
+                text=cleaned_q,
+                normalized_text=norm_q,
+                first_game_id=game_id,
+                submission_id=submission_id,
+                created_at=now,
             )
-            qp_id = int(cur.lastrowid)
 
         created = 0
         if target_answer is not None and (target_entity_id is not None or target_entity_proposal_id is not None):
-            e_id, ep_id, e_name = _resolve_entity_target(db, target_entity_id, target_entity_proposal_id)
-            if _insert_weight_proposal(
-                db,
+            e_id, ep_id, e_name = _resolve_entity_target(uow, target_entity_id, target_entity_proposal_id)
+            if uow.proposals.insert_weight_proposal_if_new(
                 entity_id=e_id,
                 entity_proposal_id=ep_id,
                 entity_name_snapshot=e_name,
@@ -367,9 +262,8 @@ def create_question_proposal(
                 created += 1
 
         if wrong_entity_id is not None and wrong_answer is not None:
-            we_id, wep_id, we_name = _resolve_entity_target(db, wrong_entity_id, None)
-            if _insert_weight_proposal(
-                db,
+            we_id, wep_id, we_name = _resolve_entity_target(uow, wrong_entity_id, None)
+            if uow.proposals.insert_weight_proposal_if_new(
                 entity_id=we_id,
                 entity_proposal_id=wep_id,
                 entity_name_snapshot=we_name,
@@ -392,72 +286,116 @@ def create_question_proposal(
         }
 
 
-def list_entity_proposals(db: SQLiteDatabase, status: str | None = "pending") -> list[dict[str, Any]]:
+def list_entity_proposals(uow_or_db: UnitOfWork | Any, status: str | None = "pending") -> list[dict[str, Any]]:
     """Return entity proposals with advisory occurrence counts (never auto-approved)."""
-    where = "WHERE ep.status = ?" if status is not None else ""
-    params: tuple[Any, ...] = (status,) if status is not None else ()
-    rows = db.fetchall(
-        f"""
-        SELECT ep.id, ep.name, ep.normalized_name, ep.description, ep.status,
-               ep.approved_entity_id, ep.first_game_id, ep.submission_id,
-               ep.reviewer_note, ep.created_at, ep.reviewed_at,
-               (SELECT COUNT(*) FROM entity_proposals ep2
-                WHERE ep2.normalized_name = ep.normalized_name) AS occurrence_count
-        FROM entity_proposals ep
-        {where}
-        ORDER BY occurrence_count DESC, ep.id ASC
-        """,
-        params,
-    )
-    return [
-        {
-            "id": int(r[0]),
-            "name": str(r[1]),
-            "normalized_name": str(r[2]),
-            "description": str(r[3] or ""),
-            "status": str(r[4]),
-            "approved_entity_id": int(r[5]) if r[5] is not None else None,
-            "first_game_id": str(r[6]) if r[6] is not None else None,
-            "submission_id": int(r[7]) if r[7] is not None else None,
-            "reviewer_note": r[8],
-            "created_at": str(r[9]),
-            "reviewed_at": r[10],
-            "occurrence_count": int(r[11]),
-        }
-        for r in rows
-    ]
+    return _as_uow(uow_or_db).proposals.list_entity_proposals(status=status)
 
 
-def list_question_proposals(db: SQLiteDatabase, status: str | None = "pending") -> list[dict[str, Any]]:
+def list_question_proposals(uow_or_db: UnitOfWork | Any, status: str | None = "pending") -> list[dict[str, Any]]:
     """Return question proposals with advisory occurrence counts (never auto-approved)."""
-    where = "WHERE qp.status = ?" if status is not None else ""
-    params: tuple[Any, ...] = (status,) if status is not None else ()
-    rows = db.fetchall(
-        f"""
-        SELECT qp.id, qp.text, qp.normalized_text, qp.status,
-               qp.approved_question_id, qp.first_game_id, qp.submission_id,
-               qp.reviewer_note, qp.created_at, qp.reviewed_at,
-               (SELECT COUNT(*) FROM question_proposals qp2
-                WHERE qp2.normalized_text = qp.normalized_text) AS occurrence_count
-        FROM question_proposals qp
-        {where}
-        ORDER BY occurrence_count DESC, qp.id ASC
-        """,
-        params,
-    )
-    return [
-        {
-            "id": int(r[0]),
-            "text": str(r[1]),
-            "normalized_text": str(r[2]),
-            "status": str(r[3]),
-            "approved_question_id": int(r[4]) if r[4] is not None else None,
-            "first_game_id": str(r[5]) if r[5] is not None else None,
-            "submission_id": int(r[6]) if r[6] is not None else None,
-            "reviewer_note": r[7],
-            "created_at": str(r[8]),
-            "reviewed_at": r[9],
-            "occurrence_count": int(r[10]),
-        }
-        for r in rows
-    ]
+    return _as_uow(uow_or_db).proposals.list_question_proposals(status=status)
+
+
+class ProposalService:
+    """Backend-agnostic service for staging and listing Layer-2 proposals."""
+
+    def __init__(
+        self,
+        db_path: str = DEFAULT_DB_PATH,
+        *,
+        uow_factory: Callable[[], UnitOfWork] | None = None,
+    ):
+        self.db_path = db_path
+        self._uow_factory = uow_factory
+
+    def _open_uow(self) -> UnitOfWork:
+        if self._uow_factory is not None:
+            return self._uow_factory()
+        from sqlite_repositories import SQLiteUnitOfWork
+
+        return SQLiteUnitOfWork(self.db_path)
+
+    def propose_weights_from_answers(
+        self,
+        *,
+        entity_id: int | None = None,
+        entity_proposal_id: int | None = None,
+        answers: Mapping[int, float],
+        source: str = "game_session",
+        game_id: str | None = None,
+        session_id: str | None = None,
+        submission_id: int | None = None,
+        skip_matching_verified: bool = True,
+    ) -> int:
+        with self._open_uow() as uow:
+            return propose_weights_from_answers(
+                uow,
+                entity_id=entity_id,
+                entity_proposal_id=entity_proposal_id,
+                answers=answers,
+                source=source,
+                game_id=game_id,
+                session_id=session_id,
+                submission_id=submission_id,
+                skip_matching_verified=skip_matching_verified,
+            )
+
+    def create_entity_proposal(
+        self,
+        *,
+        name: str,
+        description: str = "",
+        answers: Mapping[int, float] | None = None,
+        game_id: str | None = None,
+        session_id: str | None = None,
+        submission_id: int | None = None,
+        source: str = "new_entity_session",
+    ) -> dict[str, Any]:
+        with self._open_uow() as uow:
+            return create_entity_proposal(
+                uow,
+                name=name,
+                description=description,
+                answers=answers,
+                game_id=game_id,
+                session_id=session_id,
+                submission_id=submission_id,
+                source=source,
+            )
+
+    def create_question_proposal(
+        self,
+        *,
+        question_text: str,
+        target_entity_id: int | None = None,
+        target_entity_proposal_id: int | None = None,
+        wrong_entity_id: int | None = None,
+        target_answer: float | None = None,
+        wrong_answer: float | None = None,
+        game_id: str | None = None,
+        session_id: str | None = None,
+        submission_id: int | None = None,
+        source: str = "distinguishing_question",
+    ) -> dict[str, Any]:
+        with self._open_uow() as uow:
+            return create_question_proposal(
+                uow,
+                question_text=question_text,
+                target_entity_id=target_entity_id,
+                target_entity_proposal_id=target_entity_proposal_id,
+                wrong_entity_id=wrong_entity_id,
+                target_answer=target_answer,
+                wrong_answer=wrong_answer,
+                game_id=game_id,
+                session_id=session_id,
+                submission_id=submission_id,
+                source=source,
+            )
+
+    def list_entity_proposals(self, status: str | None = "pending") -> list[dict[str, Any]]:
+        with self._open_uow() as uow:
+            return list_entity_proposals(uow, status=status)
+
+    def list_question_proposals(self, status: str | None = "pending") -> list[dict[str, Any]]:
+        with self._open_uow() as uow:
+            return list_question_proposals(uow, status=status)

@@ -5,10 +5,11 @@ import hashlib
 import os
 import sqlite3
 import tempfile
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator, Sequence
+from typing import Any, Iterator, Protocol, Sequence, runtime_checkable
 
 DEFAULT_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "database.db")
 DEFAULT_DESKTOP_TEST_DB_PATH = os.path.join(
@@ -34,6 +35,121 @@ def compute_file_sha256(path: str) -> str:
 
 def _readonly_uri(db_path: str) -> str:
     return Path(os.path.abspath(db_path)).as_uri() + "?mode=ro"
+
+
+class DatabaseError(RuntimeError):
+    """Base backend-agnostic database error."""
+
+
+class IntegrityConstraintError(DatabaseError):
+    """Raised on foreign-key, unique, check, or trigger constraint violations."""
+
+
+class OperationalLockError(DatabaseError):
+    """Raised when a database lock or busy timeout occurs."""
+
+
+class DatabaseConfigurationError(DatabaseError):
+    """Raised when required connection/PRAGMA invariants fail verification."""
+
+
+@dataclass(frozen=True)
+class StatementResult:
+    """Normalized execution result returned by SqlClient.run()."""
+
+    rows: list[tuple[Any, ...]]
+    rowcount: int
+    lastrowid: int | None
+
+
+@runtime_checkable
+class SqlClient(Protocol):
+    """Backend-agnostic SQL execution and transaction boundary."""
+
+    @property
+    def cache_key(self) -> str: ...
+
+    @property
+    def in_transaction(self) -> bool: ...
+
+    def run(self, sql: str, params: Sequence[Any] = ()) -> StatementResult: ...
+
+    def fetchone(self, sql: str, params: Sequence[Any] = ()) -> tuple[Any, ...] | None: ...
+
+    def fetchall(self, sql: str, params: Sequence[Any] = ()) -> list[tuple[Any, ...]]: ...
+
+    def transaction(self, mode: str = "IMMEDIATE") -> AbstractContextManager["SqlClient"]: ...
+
+    def close(self) -> None: ...
+
+
+def _translate_sqlite_error(exc: sqlite3.Error) -> DatabaseError:
+    if isinstance(exc, sqlite3.IntegrityError):
+        return IntegrityConstraintError(str(exc))
+    if isinstance(exc, sqlite3.OperationalError):
+        msg = str(exc).lower()
+        if "locked" in msg or "busy" in msg:
+            return OperationalLockError(str(exc))
+    return DatabaseError(str(exc))
+
+
+class SQLiteSqlClient:
+    """SqlClient adapter over SQLiteDatabase without altering legacy SQLiteDatabase API."""
+
+    def __init__(self, db_or_path: "SQLiteDatabase | str" = DEFAULT_DB_PATH, *, timeout: float = 15.0):
+        if isinstance(db_or_path, SQLiteDatabase):
+            self._db = db_or_path
+            self._owns_db = False
+        else:
+            self._db = SQLiteDatabase(db_or_path, timeout=timeout)
+            self._owns_db = True
+
+    @property
+    def cache_key(self) -> str:
+        return f"sqlite:{self._db.db_path}"
+
+    @property
+    def in_transaction(self) -> bool:
+        return bool(self._db._require_conn().in_transaction)
+
+    def run(self, sql: str, params: Sequence[Any] = ()) -> StatementResult:
+        try:
+            cur = self._db.execute(sql, params)
+            rows = cur.fetchall() if cur.description is not None else []
+            lastrowid = int(cur.lastrowid) if (cur.description is None and cur.lastrowid) else None
+            return StatementResult(rows=rows, rowcount=int(cur.rowcount), lastrowid=lastrowid)
+        except sqlite3.Error as exc:
+            raise _translate_sqlite_error(exc) from exc
+
+    def fetchone(self, sql: str, params: Sequence[Any] = ()) -> tuple[Any, ...] | None:
+        try:
+            return self._db.fetchone(sql, params)
+        except sqlite3.Error as exc:
+            raise _translate_sqlite_error(exc) from exc
+
+    def fetchall(self, sql: str, params: Sequence[Any] = ()) -> list[tuple[Any, ...]]:
+        try:
+            return self._db.fetchall(sql, params)
+        except sqlite3.Error as exc:
+            raise _translate_sqlite_error(exc) from exc
+
+    @contextmanager
+    def transaction(self, mode: str = "IMMEDIATE") -> Iterator["SQLiteSqlClient"]:
+        try:
+            with self._db.transaction(mode):
+                yield self
+        except sqlite3.Error as exc:
+            raise _translate_sqlite_error(exc) from exc
+
+    def close(self) -> None:
+        if self._owns_db:
+            self._db.close()
+
+    def __enter__(self) -> "SQLiteSqlClient":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()
 
 
 class SQLiteDatabase:

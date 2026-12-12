@@ -13,8 +13,9 @@ from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 import numpy as np
 
-from db import SQLiteDatabase
+from db import SQLiteDatabase, StatementResult, _translate_sqlite_error
 import proposal_service
+from repositories import KnowledgeBaseSnapshotData
 
 DB_NAME = os.path.join(os.path.dirname(os.path.abspath(__file__)), "database.db")
 ANSWER_VALUES = (0.0, 0.25, 0.5, 0.75, 1.0)
@@ -46,6 +47,42 @@ class KnowledgeBase:
     kb_version: int = 1
 
     @classmethod
+    def from_data(cls, snapshot: KnowledgeBaseSnapshotData) -> "KnowledgeBase":
+        """Construct an immutable KnowledgeBase strictly from plain snapshot tuples."""
+        entities = tuple(
+            (int(r[0]), str(r[1]), "" if r[2] is None else str(r[2]))
+            for r in snapshot.entities
+        )
+        questions = tuple(
+            (int(r[0]), str(r[1]))
+            for r in snapshot.questions
+        )
+        e_index = {row[0]: i for i, row in enumerate(entities)}
+        q_index = {row[0]: i for i, row in enumerate(questions)}
+        weight_matrix = np.full((len(entities), len(questions)), UNKNOWN_WEIGHT, dtype=float)
+        known_mask = np.zeros((len(entities), len(questions)), dtype=bool)
+
+        for entity_id, question_id, weight in snapshot.known_weights:
+            if entity_id in e_index and question_id in q_index and weight is not None:
+                val = float(weight)
+                if val != UNKNOWN_WEIGHT:
+                    i, j = e_index[entity_id], q_index[question_id]
+                    weight_matrix[i, j] = val
+                    known_mask[i, j] = True
+
+        weight_matrix.setflags(write=False)
+        known_mask.setflags(write=False)
+        return cls(
+            entities=entities,
+            questions=questions,
+            e_index=e_index,
+            q_index=q_index,
+            weight_matrix=weight_matrix,
+            known_mask=known_mask,
+            kb_version=int(snapshot.kb_version),
+        )
+
+    @classmethod
     def from_connection(
         cls,
         conn: sqlite3.Connection,
@@ -62,11 +99,6 @@ class KnowledgeBase:
             for r in cur.execute("SELECT id, text FROM questions ORDER BY id").fetchall()
         )
 
-        e_index = {row[0]: i for i, row in enumerate(entities)}
-        q_index = {row[0]: i for i, row in enumerate(questions)}
-        weight_matrix = np.full((len(entities), len(questions)), UNKNOWN_WEIGHT, dtype=float)
-        known_mask = np.zeros((len(entities), len(questions)), dtype=bool)
-
         kb_version = 1
         has_meta = cur.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kb_meta'"
@@ -79,6 +111,7 @@ class KnowledgeBase:
         weight_cols = {row[1] for row in cur.execute("PRAGMA table_info(weights)").fetchall()}
         has_state = "state" in weight_cols
 
+        known_weights: list[tuple[int, int, float]] = []
         if load_known_only:
             if has_state:
                 rows = cur.execute(
@@ -93,41 +126,28 @@ class KnowledgeBase:
                     (UNKNOWN_WEIGHT,),
                 ).fetchall()
             for entity_id, question_id, weight in rows:
-                if entity_id in e_index and question_id in q_index:
-                    i, j = e_index[entity_id], q_index[question_id]
-                    weight_matrix[i, j] = float(weight)
-                    known_mask[i, j] = True
+                known_weights.append((int(entity_id), int(question_id), float(weight)))
         else:
             if has_state:
                 rows = cur.execute(
                     "SELECT entity_id, question_id, weight, state FROM weights"
                 ).fetchall()
                 for entity_id, question_id, weight, state in rows:
-                    if entity_id in e_index and question_id in q_index:
-                        if state == "known" and weight is not None and float(weight) != UNKNOWN_WEIGHT:
-                            i, j = e_index[entity_id], q_index[question_id]
-                            weight_matrix[i, j] = float(weight)
-                            known_mask[i, j] = True
+                    if state == "known" and weight is not None and float(weight) != UNKNOWN_WEIGHT:
+                        known_weights.append((int(entity_id), int(question_id), float(weight)))
             else:
                 rows = cur.execute("SELECT entity_id, question_id, weight FROM weights").fetchall()
                 for entity_id, question_id, weight in rows:
-                    if entity_id in e_index and question_id in q_index:
-                        if weight is not None and float(weight) != UNKNOWN_WEIGHT:
-                            i, j = e_index[entity_id], q_index[question_id]
-                            weight_matrix[i, j] = float(weight)
-                            known_mask[i, j] = True
+                    if weight is not None and float(weight) != UNKNOWN_WEIGHT:
+                        known_weights.append((int(entity_id), int(question_id), float(weight)))
 
-        weight_matrix.setflags(write=False)
-        known_mask.setflags(write=False)
-        return cls(
+        snapshot = KnowledgeBaseSnapshotData(
             entities=entities,
             questions=questions,
-            e_index=e_index,
-            q_index=q_index,
-            weight_matrix=weight_matrix,
-            known_mask=known_mask,
+            known_weights=tuple(known_weights),
             kb_version=kb_version,
         )
+        return cls.from_data(snapshot)
 
     @classmethod
     def from_database(
@@ -441,35 +461,58 @@ class SessionEvaluator:
 
 
 class _ConnectionBridge:
-    """Minimal DB adapter over an open sqlite3.Connection for proposal_service calls."""
+    """Minimal SqlClient adapter over an open sqlite3.Connection for legacy engine calls."""
 
-    def __init__(self, conn: sqlite3.Connection):
+    def __init__(self, conn: sqlite3.Connection, db_path: str = ":memory:"):
         self.conn = conn
+        self._cache_key = f"sqlite:{db_path}"
 
-    def _require_conn(self) -> sqlite3.Connection:
-        return self.conn
+    @property
+    def cache_key(self) -> str:
+        return self._cache_key
 
-    def execute(self, sql: str, params: Sequence[Any] = ()) -> sqlite3.Cursor:
-        return self.conn.execute(sql, params)
+    @property
+    def in_transaction(self) -> bool:
+        return bool(self.conn.in_transaction)
+
+    def run(self, sql: str, params: Sequence[Any] = ()) -> StatementResult:
+        try:
+            cur = self.conn.execute(sql, params)
+            rows = cur.fetchall() if cur.description is not None else []
+            lastrowid = int(cur.lastrowid) if (cur.description is None and cur.lastrowid) else None
+            return StatementResult(rows=rows, rowcount=int(cur.rowcount), lastrowid=lastrowid)
+        except sqlite3.Error as exc:
+            raise _translate_sqlite_error(exc) from exc
 
     def fetchone(self, sql: str, params: Sequence[Any] = ()) -> tuple[Any, ...] | None:
-        return self.conn.execute(sql, params).fetchone()
+        try:
+            return self.conn.execute(sql, params).fetchone()
+        except sqlite3.Error as exc:
+            raise _translate_sqlite_error(exc) from exc
 
     def fetchall(self, sql: str, params: Sequence[Any] = ()) -> list[tuple[Any, ...]]:
-        return self.conn.execute(sql, params).fetchall()
+        try:
+            return self.conn.execute(sql, params).fetchall()
+        except sqlite3.Error as exc:
+            raise _translate_sqlite_error(exc) from exc
 
     @contextmanager
     def transaction(self, mode: str = "IMMEDIATE") -> Iterator["_ConnectionBridge"]:
         if self.conn.in_transaction:
-            yield self
-            return
+            raise RuntimeError("Nested transactions are not supported")
         try:
             yield self
+        except sqlite3.Error as exc:
+            self.conn.rollback()
+            raise _translate_sqlite_error(exc) from exc
         except BaseException:
             self.conn.rollback()
             raise
         else:
             self.conn.commit()
+
+    def close(self) -> None:
+        pass
 
 
 class AkinatorEngine:
