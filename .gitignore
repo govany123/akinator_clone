@@ -1,0 +1,27 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+*.log
+
+# SQLite runtime sidecars
+*.db-wal
+*.db-shm
+*.db-journal
+
+# Temporary database dumps and backup files
+database_backup.db
+database_before_v3_*.db
+*.db.bak
+*.bak
+*.sql
+*.dump
+
+# Temporary and cache artifacts
+*.tmp
+.pytest_cache/
+.mypy_cache/
+*.egg-info/
