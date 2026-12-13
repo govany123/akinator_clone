@@ -15,6 +15,7 @@ __pycache__/
 *.log
 *.tmp
 frontend/
+admin-frontend/
 tests/
 main.py
 admin_panel.py
