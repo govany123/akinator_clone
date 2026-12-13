@@ -9,15 +9,19 @@ Enforces strict separation:
 """
 from __future__ import annotations
 
+import copy
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
+import random
 import sqlite3
+import statistics
 from typing import Any
 
-from engine import KnowledgeBase
+from engine import ANSWER_VALUES, KnowledgeBase, SessionEvaluator
 import kb_optimizer
 
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -163,6 +167,7 @@ class KnowledgeStudioWorkspace:
             "created_at": _utc_now_iso(),
             "next_rev": 1,
             "decisions": {},
+            "last_benchmark": None,
             "history": [
                 {
                     "revision_id": 0,
@@ -170,6 +175,7 @@ class KnowledgeStudioWorkspace:
                     "summary": f"Initialized isolated working copy from {os.path.basename(self.source_db_path)}",
                     "timestamp": _utc_now_iso(),
                     "snapshot_before": baseline_snap,
+                    "decisions_before": {},
                     "rolled_back": False,
                     "stats": validation,
                 }
@@ -270,7 +276,11 @@ class KnowledgeStudioWorkspace:
         fn: Any,
         proposal_key: str | None = None,
     ) -> dict[str, Any]:
+        if proposal_key and self._state.get("decisions", {}).get(proposal_key, {}).get("status") == "approved":
+            raise ValueError(f"Proposal {proposal_key!r} has already been approved")
+
         rev_id = int(self._state["next_rev"])
+        decisions_before = copy.deepcopy(self._state.get("decisions", {}))
         snap_before = self._snapshot_before_mutation(rev_id)
 
         conn = self._open_working_rw()
@@ -304,6 +314,7 @@ class KnowledgeStudioWorkspace:
             "proposal_key": proposal_key,
             "timestamp": _utc_now_iso(),
             "snapshot_before": snap_before,
+            "decisions_before": decisions_before,
             "rolled_back": False,
             "details": op_result,
             "validation": validation,
@@ -315,6 +326,7 @@ class KnowledgeStudioWorkspace:
     def get_status(self) -> dict[str, Any]:
         validation = _validate_sqlite(self.working_db_path)
         decisions = self._state.get("decisions", {})
+        bm = self.get_last_benchmark()
         return {
             "layer_1_source_db": self.source_db_path,
             "layer_1_source_sha256": self._state.get("source_sha256"),
@@ -324,6 +336,16 @@ class KnowledgeStudioWorkspace:
             "approved_count": sum(1 for d in decisions.values() if d.get("status") == "approved"),
             "rejected_count": sum(1 for d in decisions.values() if d.get("status") == "rejected"),
             "revision_count": len(self._state.get("history", [])) - 1,
+            "benchmark_summary": (
+                {
+                    "is_stale": bm["is_stale"],
+                    "has_regressions": bool(bm.get("regressions")),
+                    "regressions": bm.get("regressions", []),
+                    "deltas": bm.get("deltas", {}),
+                }
+                if bm
+                else None
+            ),
         }
 
     def get_analysis(self) -> dict[str, Any]:
@@ -340,17 +362,149 @@ class KnowledgeStudioWorkspace:
             item["proposal_key"] = key
             item["review_status"] = decisions.get(key, {}).get("status", "pending")
 
+        for bucket_items in analysis["poor_coverage_questions"]["items"].values():
+            for item in bucket_items:
+                key = f"poor_q:{item['question_id']}"
+                item["proposal_key"] = key
+                item["review_status"] = decisions.get(key, {}).get("status", "pending")
+
+        for item in analysis.get("inconsistent_patterns", []):
+            qids = ",".join(str(q) for q in item.get("question_ids", []))
+            key = f"inconsistent:{item['entity_id']}:{qids}"
+            item["proposal_key"] = key
+            item["review_status"] = decisions.get(key, {}).get("status", "pending")
+
         for item in analysis["suggested_corrections"]["weight_normalizations"]:
             key = _proposal_key_weight_norm(item["entity_id"], item["question_id"])
+            item["proposal_key"] = key
+            item["review_status"] = decisions.get(key, {}).get("status", "pending")
+
+        for item in analysis["suggested_corrections"]["missing_knowledge_backfill_queue"]:
+            key = f"backfill:{item['entity_id']}:{item['question_id']}"
             item["proposal_key"] = key
             item["review_status"] = decisions.get(key, {}).get("status", "pending")
 
         analysis["studio_status"] = self.get_status()
         return analysis
 
+    def query_proposals(
+        self,
+        *,
+        category: str = "all",
+        priority: str = "all",
+        status: str = "all",
+        min_confidence: float = 0.0,
+        q: str = "",
+        sort_by: str = "priority",
+        page: int = 1,
+        page_size: int = 25,
+    ) -> dict[str, Any]:
+        """Return filtered, sorted, and paginated review proposals across categories."""
+        analysis = self.get_analysis()
+        all_items: list[dict[str, Any]] = []
+
+        for item in analysis["duplicate_entities"]:
+            all_items.append({
+                **item,
+                "title": f"[{item['keep_entity_id']}] {item['keep_entity_name']} ← [{item['merge_entity_id']}] {item['merge_entity_name']}",
+                "search_blob": f"{item['keep_entity_id']} {item['keep_entity_name']} {item['merge_entity_id']} {item['merge_entity_name']} {item['reason']}".lower(),
+            })
+        for item in analysis["duplicate_questions"]:
+            all_items.append({
+                **item,
+                "title": f"Q{item['keep_question_id']}: {item['keep_question_text']} ← Q{item['retire_question_id']}: {item['retire_question_text']}",
+                "search_blob": f"q{item['keep_question_id']} {item['keep_question_text']} q{item['retire_question_id']} {item['retire_question_text']} {item['reason']}".lower(),
+            })
+        for item in analysis["suggested_corrections"]["weight_normalizations"]:
+            all_items.append({
+                **item,
+                "title": f"[{item['entity_id']}] {item['entity_name']} / Q{item['question_id']}: {item['current_weight']} → {item['suggested_weight']}",
+                "search_blob": f"{item['entity_id']} {item['entity_name']} q{item['question_id']} {item['question_text']} {item['reason']}".lower(),
+            })
+        for item in analysis.get("inconsistent_patterns", []):
+            all_items.append({
+                **item,
+                "title": f"[{item['entity_id']}] {item['entity_name']}: {item['summary']}",
+                "search_blob": f"{item['entity_id']} {item['entity_name']} {item['summary']} {item['reason']}".lower(),
+            })
+        for bucket_items in analysis["poor_coverage_questions"]["items"].values():
+            for item in bucket_items:
+                all_items.append({
+                    **item,
+                    "title": f"Q{item['question_id']}: {item['text']}",
+                    "search_blob": f"q{item['question_id']} {item['text']} {item['category']} {item['reason']}".lower(),
+                })
+        for item in analysis["suggested_corrections"]["missing_knowledge_backfill_queue"]:
+            all_items.append({
+                **item,
+                "title": f"[{item['entity_id']}] {item['entity_name']} / Q{item['question_id']}: {item['question_text']}",
+                "search_blob": f"{item['entity_id']} {item['entity_name']} q{item['question_id']} {item['question_text']} {item['reason']}".lower(),
+            })
+
+        category_counts: dict[str, int] = {}
+        for it in all_items:
+            c = str(it.get("category", "other"))
+            category_counts[c] = category_counts.get(c, 0) + 1
+
+        poor_cats = {"dead_zero_known", "single_entity_known", "zero_variance_multi", "low_coverage_two_sided"}
+        query_norm = (q or "").strip().lower()
+        filtered = []
+        for it in all_items:
+            it_cat = str(it.get("category", ""))
+            if category != "all":
+                if category == "poor_question":
+                    if it_cat not in poor_cats:
+                        continue
+                elif it_cat != category:
+                    continue
+            if priority != "all" and it.get("priority") != priority:
+                continue
+            if status != "all" and it.get("review_status") != status:
+                continue
+            conf = float(it.get("confidence", 0.0))
+            if conf < float(min_confidence):
+                continue
+            if query_norm and query_norm not in it["search_blob"]:
+                continue
+            filtered.append(it)
+
+        prio_rank = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
+        if sort_by == "confidence_desc":
+            filtered.sort(key=lambda x: (-float(x.get("confidence", 0.0)), prio_rank.get(str(x.get("priority")), 9), str(x.get("proposal_key", ""))))
+        elif sort_by == "confidence_asc":
+            filtered.sort(key=lambda x: (float(x.get("confidence", 0.0)), prio_rank.get(str(x.get("priority")), 9), str(x.get("proposal_key", ""))))
+        elif sort_by == "status":
+            st_rank = {"pending": 0, "approved": 1, "rejected": 2}
+            filtered.sort(key=lambda x: (st_rank.get(str(x.get("review_status")), 9), prio_rank.get(str(x.get("priority")), 9), -float(x.get("confidence", 0.0))))
+        else:
+            filtered.sort(key=lambda x: (prio_rank.get(str(x.get("priority")), 9), -float(x.get("confidence", 0.0)), str(x.get("proposal_key", ""))))
+
+        safe_size = max(1, min(int(page_size), 100))
+        total = len(filtered)
+        total_pages = max(1, math.ceil(total / safe_size))
+        safe_page = max(1, min(int(page), total_pages))
+        start = (safe_page - 1) * safe_size
+        page_items = [{k: v for k, v in it.items() if k != "search_blob"} for it in filtered[start : start + safe_size]]
+
+        return {
+            "total": total,
+            "page": safe_page,
+            "page_size": safe_size,
+            "total_pages": total_pages,
+            "category_counts": dict(sorted(category_counts.items())),
+            "items": page_items,
+        }
+
     def reject_proposal(self, proposal_key: str, category: str, note: str = "") -> dict[str, Any]:
         if not proposal_key.strip():
             raise ValueError("proposal_key is required")
+        existing = self._state.get("decisions", {}).get(proposal_key, {})
+        if existing.get("status") == "approved":
+            raise ValueError("Cannot reject a proposal that has already been approved")
+        if existing.get("status") == "rejected":
+            raise ValueError(f"Proposal {proposal_key!r} is already rejected")
+
+        decisions_before = copy.deepcopy(self._state.get("decisions", {}))
         rev_id = int(self._state["next_rev"])
         self._state["next_rev"] = rev_id + 1
         self._state["decisions"][proposal_key] = {
@@ -367,6 +521,7 @@ class KnowledgeStudioWorkspace:
             "proposal_key": proposal_key,
             "timestamp": _utc_now_iso(),
             "snapshot_before": None,
+            "decisions_before": decisions_before,
             "rolled_back": False,
             "details": {"category": category, "note": note.strip()},
         }
@@ -431,6 +586,9 @@ class KnowledgeStudioWorkspace:
                     else:
                         agreeing += 1
 
+            total_entities = int(conn.execute("SELECT COUNT(*) FROM entities").fetchone()[0])
+            merge_row_count = int(conn.execute("SELECT COUNT(*) FROM weights WHERE entity_id = ?", (merge_id,)).fetchone()[0])
+
             fk_refs: dict[str, int] = {}
             for tbl, col in (
                 ("knowledge_proposals", "entity_id"),
@@ -438,6 +596,7 @@ class KnowledgeStudioWorkspace:
                 ("game_sessions", "correct_entity_id"),
                 ("game_guesses", "entity_id"),
                 ("failed_guess_submissions", "existing_entity_id"),
+                ("failed_guess_submissions", "last_wrong_entity_id"),
                 ("entity_proposals", "approved_entity_id"),
             ):
                 if col in _table_columns(conn, tbl):
@@ -458,6 +617,14 @@ class KnowledgeStudioWorkspace:
                 "transferable_count": len(transferable),
                 "conflict_count": len(conflicts),
                 "fk_references_to_repoint": fk_refs,
+            },
+            "before_after": {
+                "entities_before": total_entities,
+                "entities_after": total_entities - 1,
+                "keep_known_before": len(keep_w),
+                "keep_known_after": len(keep_w) + len(transferable),
+                "weights_removed": merge_row_count,
+                "fk_references_repointed": sum(fk_refs.values()),
             },
             "transferable_weights": transferable,
             "conflicting_weights": conflicts,
@@ -554,6 +721,18 @@ class KnowledgeStudioWorkspace:
                         "keep_weight": keep_w[eid],
                         "retire_weight": rw,
                     })
+            total_questions = int(conn.execute("SELECT COUNT(*) FROM questions").fetchone()[0])
+            retire_row_count = int(conn.execute("SELECT COUNT(*) FROM weights WHERE question_id = ?", (retire_id,)).fetchone()[0])
+            q_fk_refs: dict[str, int] = {}
+            for tbl, col in (
+                ("knowledge_proposals", "question_id"),
+                ("question_proposals", "approved_question_id"),
+                ("game_answers", "question_id"),
+            ):
+                if col in _table_columns(conn, tbl):
+                    cnt = int(conn.execute(f"SELECT COUNT(*) FROM {tbl} WHERE {col} = ?", (retire_id,)).fetchone()[0])
+                    if cnt:
+                        q_fk_refs[f"{tbl}.{col}"] = cnt
         finally:
             conn.close()
 
@@ -565,6 +744,15 @@ class KnowledgeStudioWorkspace:
                 "retire_known": len(retire_w),
                 "transferable_count": len(transferable),
                 "conflict_count": len(conflicts),
+                "fk_references_to_repoint": q_fk_refs,
+            },
+            "before_after": {
+                "questions_before": total_questions,
+                "questions_after": total_questions - 1,
+                "keep_known_before": len(keep_w),
+                "keep_known_after": len(keep_w) + len(transferable),
+                "weights_removed": retire_row_count,
+                "fk_references_repointed": sum(q_fk_refs.values()),
             },
             "transferable_weights": transferable,
             "conflicting_weights": conflicts,
@@ -725,7 +913,12 @@ class KnowledgeStudioWorkspace:
             for r in rows
         ]
 
-    def get_entity_detail(self, entity_id: int, filter_state: str = "all") -> dict[str, Any]:
+    def get_entity_detail(
+        self,
+        entity_id: int,
+        filter_state: str = "all",
+        query: str = "",
+    ) -> dict[str, Any]:
         conn = sqlite3.connect(
             Path(self.working_db_path).as_uri() + "?mode=ro", uri=True, timeout=15.0
         )
@@ -751,23 +944,38 @@ class KnowledgeStudioWorkspace:
         finally:
             conn.close()
 
+        q_filter = (query or "").strip().lower()
         items = []
         known_total = 0
+        total_questions = len(rows)
+        is_real_person: bool | None = None
         for r in rows:
+            qid = int(r["question_id"])
+            qtext = str(r["question_text"])
             st = str(r["state"])
             w = float(r["weight"])
             if st == "known" and w != 0.5:
                 known_total += 1
+                if qid == 1:
+                    is_real_person = True if w >= 0.75 else (False if w <= 0.25 else None)
             if filter_state == "known" and st != "known":
                 continue
             if filter_state == "unknown" and st == "known":
                 continue
+            if q_filter and q_filter not in qtext.lower() and f"q{qid}" != q_filter:
+                continue
             items.append({
-                "question_id": int(r["question_id"]),
-                "question_text": str(r["question_text"]),
+                "question_id": qid,
+                "question_text": qtext,
                 "weight": w,
                 "state": st,
             })
+
+        inconsistent_flags = [
+            f for f in kb_optimizer.analyze_knowledge_base(self.working_db_path).get("inconsistent_patterns", [])
+            if f["entity_id"] == entity_id
+        ]
+        coverage_pct = round((known_total / total_questions * 100.0) if total_questions else 0.0, 2)
 
         return {
             "entity": {
@@ -775,6 +983,11 @@ class KnowledgeStudioWorkspace:
                 "name": str(ent["name"]),
                 "description": str(ent["description"] or ""),
                 "known_count": known_total,
+                "unknown_count": total_questions - known_total,
+                "total_questions": total_questions,
+                "coverage_pct": coverage_pct,
+                "is_real_person": is_real_person,
+                "inconsistent_flags": inconsistent_flags,
             },
             "questions": items,
         }
@@ -796,21 +1009,31 @@ class KnowledgeStudioWorkspace:
         _backup_sqlite(snap_path, self.working_db_path, source_readonly=True)
         validation = _validate_sqlite(self.working_db_path)
 
-        # Mark rolled-back DB revisions and revert their approval decisions cleanly
+        # Restore exact decisions map from before revision_id when recorded
+        if "decisions_before" in target_entry:
+            self._state["decisions"] = copy.deepcopy(target_entry["decisions_before"])
+        else:
+            for h in self._state.get("history", []):
+                if int(h["revision_id"]) >= int(revision_id) and h.get("snapshot_before"):
+                    pk = h.get("proposal_key")
+                    if pk and pk in self._state.get("decisions", {}):
+                        if self._state["decisions"][pk].get("revision_id") == h["revision_id"]:
+                            del self._state["decisions"][pk]
+
         for h in self._state.get("history", []):
-            if int(h["revision_id"]) >= int(revision_id) and h.get("snapshot_before"):
+            if int(h["revision_id"]) >= int(revision_id) and h.get("action") not in (
+                "workspace_initialized",
+                "rollback",
+                "export_approved",
+            ):
                 h["rolled_back"] = True
-                pk = h.get("proposal_key")
-                if pk and pk in self._state.get("decisions", {}):
-                    if self._state["decisions"][pk].get("revision_id") == h["revision_id"]:
-                        del self._state["decisions"][pk]
 
         new_rev = int(self._state["next_rev"])
         self._state["next_rev"] = new_rev + 1
         entry = {
             "revision_id": new_rev,
             "action": "rollback",
-            "summary": f"Rolled back working copy to pre-revision #{revision_id} state",
+            "summary": f"Rolled back working copy and review decisions to pre-revision #{revision_id} state",
             "proposal_key": None,
             "timestamp": _utc_now_iso(),
             "snapshot_before": snap_path,
@@ -820,6 +1043,155 @@ class KnowledgeStudioWorkspace:
         self._state["history"].append(entry)
         self._save_state()
         return entry
+
+    def _simulate_kb_on_targets(
+        self,
+        kb: KnowledgeBase,
+        target_ids: list[int],
+        *,
+        max_questions: int = 35,
+        threshold: float = 0.78,
+    ) -> dict[str, Any]:
+        q1_idx = kb.q_index.get(1)
+        rows = []
+        for eid in target_ids:
+            t_idx = kb.e_index.get(eid)
+            if t_idx is None:
+                continue
+            target_weights = kb.weight_matrix[t_idx]
+            target_known = kb.known_mask[t_idx]
+            probs = SessionEvaluator.initial_probs(kb)
+            asked: set[int] = set()
+            answers: dict[int, float] = {}
+            rejected: set[int] = set()
+            stop_reason = "max_questions"
+
+            while len(asked) < max_questions:
+                guess = SessionEvaluator.get_top_guess(kb, probs)
+                dec = SessionEvaluator.get_guess_decision(
+                    kb, probs, asked, answers, min_probability=threshold
+                )
+                if guess and dec["ready"]:
+                    stop_reason = "confidence"
+                    break
+                nq = SessionEvaluator.get_best_next_question(kb, probs, asked)
+                if not nq:
+                    stop_reason = "no_question"
+                    break
+                qid, _ = nq
+                q_idx = kb.q_index[qid]
+                if target_known[q_idx]:
+                    stored = float(target_weights[q_idx])
+                    ans = min(ANSWER_VALUES, key=lambda v: abs(v - stored))
+                else:
+                    ans = 0.5
+                res = SessionEvaluator.apply_answer(kb, probs, rejected, qid, ans)
+                probs = res["probs"]
+                asked.add(qid)
+                answers[qid] = ans
+
+            top3 = SessionEvaluator.get_top_candidates(kb, probs, 3)
+            top1_ok = bool(top3 and top3[0][0] == eid)
+            top3_ok = any(c[0] == eid for c in top3)
+            cat = "unknown"
+            if q1_idx is not None and target_known[q1_idx]:
+                cat = "real" if float(target_weights[q1_idx]) >= 0.75 else ("fictional" if float(target_weights[q1_idx]) <= 0.25 else "unknown")
+
+            rows.append({
+                "entity_id": eid,
+                "category": cat,
+                "asked": len(asked),
+                "stop_reason": stop_reason,
+                "top1_ok": top1_ok,
+                "top3_ok": top3_ok,
+                "early_wrong": stop_reason == "confidence" and not top1_ok,
+            })
+
+        def _agg(sub: list[dict[str, Any]]) -> dict[str, Any]:
+            n = len(sub)
+            if not n:
+                return {"n": 0, "top1_pct": 0.0, "top3_pct": 0.0, "avg_questions": 0.0, "median_questions": 0.0}
+            asked_vals = [r["asked"] for r in sub]
+            return {
+                "n": n,
+                "top1_pct": round(sum(r["top1_ok"] for r in sub) / n * 100.0, 2),
+                "top3_pct": round(sum(r["top3_ok"] for r in sub) / n * 100.0, 2),
+                "avg_questions": round(statistics.mean(asked_vals), 2),
+                "median_questions": round(statistics.median(asked_vals), 1),
+            }
+
+        overall = _agg(rows)
+        return {
+            **overall,
+            "entities_in_kb": len(kb.entities),
+            "questions_in_kb": len(kb.questions),
+            "confidence_stops": sum(1 for r in rows if r["stop_reason"] == "confidence"),
+            "max_question_stops": sum(1 for r in rows if r["stop_reason"] == "max_questions"),
+            "early_wrong_stops": sum(1 for r in rows if r["early_wrong"]),
+            "by_category": {
+                "real": _agg([r for r in rows if r["category"] == "real"]),
+                "fictional": _agg([r for r in rows if r["category"] == "fictional"]),
+            },
+        }
+
+    def run_benchmark(self, *, trials: int = 50, seed: int = 42) -> dict[str, Any]:
+        """Run a fair, reproducible source-vs-working benchmark on shared entity IDs."""
+        safe_trials = max(1, min(int(trials), 304))
+        src_kb = KnowledgeBase.from_sqlite_path(self.source_db_path, load_known_only=True)
+        wrk_kb = KnowledgeBase.from_sqlite_path(self.working_db_path, load_known_only=True)
+
+        common_ids = sorted(set(src_kb.e_index.keys()) & set(wrk_kb.e_index.keys()))
+        if not common_ids:
+            raise ValueError("Source and working databases share no entity IDs to benchmark")
+        rng = random.Random(int(seed))
+        target_ids = rng.sample(common_ids, min(safe_trials, len(common_ids)))
+
+        src_metrics = self._simulate_kb_on_targets(src_kb, target_ids)
+        wrk_metrics = self._simulate_kb_on_targets(wrk_kb, target_ids)
+
+        deltas = {
+            "top1_pct": round(wrk_metrics["top1_pct"] - src_metrics["top1_pct"], 2),
+            "top3_pct": round(wrk_metrics["top3_pct"] - src_metrics["top3_pct"], 2),
+            "avg_questions": round(wrk_metrics["avg_questions"] - src_metrics["avg_questions"], 2),
+            "real_top1_pct": round(wrk_metrics["by_category"]["real"]["top1_pct"] - src_metrics["by_category"]["real"]["top1_pct"], 2),
+            "real_avg_questions": round(wrk_metrics["by_category"]["real"]["avg_questions"] - src_metrics["by_category"]["real"]["avg_questions"], 2),
+            "early_wrong_stops": wrk_metrics["early_wrong_stops"] - src_metrics["early_wrong_stops"],
+        }
+        regressions: list[str] = []
+        if deltas["top1_pct"] < 0:
+            regressions.append(f"Top-1 accuracy dropped by {abs(deltas['top1_pct'])} pp")
+        if deltas["top3_pct"] < 0:
+            regressions.append(f"Top-3 accuracy dropped by {abs(deltas['top3_pct'])} pp")
+        if deltas["early_wrong_stops"] > 0:
+            regressions.append(f"Early wrong confidence stops increased by +{deltas['early_wrong_stops']}")
+        if deltas["avg_questions"] > 0.5:
+            regressions.append(f"Average questions increased by +{deltas['avg_questions']}")
+
+        current_rev = int(self._state.get("next_rev", 1)) - 1
+        result = {
+            "timestamp": _utc_now_iso(),
+            "trials": len(target_ids),
+            "seed": int(seed),
+            "working_rev": current_rev,
+            "is_stale": False,
+            "source": src_metrics,
+            "working": wrk_metrics,
+            "deltas": deltas,
+            "regressions": regressions,
+        }
+        self._state["last_benchmark"] = result
+        self._save_state()
+        return result
+
+    def get_last_benchmark(self) -> dict[str, Any] | None:
+        bm = self._state.get("last_benchmark")
+        if not bm:
+            return None
+        current_rev = int(self._state.get("next_rev", 1)) - 1
+        return {
+            **bm,
+            "is_stale": int(bm.get("working_rev", -1)) != current_rev,
+        }
 
     def export_approved_db(self, output_path: str | None = None) -> dict[str, Any]:
         if output_path is None or not str(output_path).strip():

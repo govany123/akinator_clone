@@ -333,9 +333,16 @@ def detect_duplicate_entities(
             keep_map, merge_map = e_known_map[keep["id"]], e_known_map[merge["id"]]
             transferable = sum(1 for qid in merge_map if qid not in keep_map)
             is_real = _is_real_entity(keep_map) is True or _is_real_entity(merge_map) is True
+            agreement_ratio = (agreeing / len(shared)) if shared else 0.75
+            conf = round(
+                max(0.5, min(0.99, 0.55 * best_sim + 0.35 * agreement_ratio + (0.10 if shared_aliases else 0.0) - 0.12 * conflicting)),
+                3,
+            )
 
             proposals.append({
                 "priority": "P0",
+                "category": "duplicate_entity",
+                "confidence": conf,
                 "action": "merge_entity_for_review",
                 "keep_entity_id": keep["id"],
                 "keep_entity_name": keep["name"],
@@ -395,9 +402,13 @@ def detect_duplicate_questions(
             keep_map, retire_map = q_known_map[keep["id"]], q_known_map[retire["id"]]
             transferable = sum(1 for eid in retire_map if eid not in keep_map)
             is_real_q = any(kw in keep["text"] or kw in retire["text"] for kw in _REAL_PERSON_Q_KEYWORDS)
+            agreement_ratio = ((len(shared) - conflicting) / len(shared)) if shared else 0.85
+            q_conf = round(max(0.5, min(0.99, 0.70 * sim + 0.30 * agreement_ratio - 0.08 * conflicting)), 3)
 
             proposals.append({
                 "priority": "P1",
+                "category": "duplicate_question",
+                "confidence": q_conf,
                 "action": "merge_or_retire_question_for_review",
                 "keep_question_id": keep["id"],
                 "keep_question_text": keep["text"],
@@ -465,21 +476,25 @@ def detect_poor_coverage_questions(
         if kc == 0:
             entry["priority"] = "P1"
             entry["category"] = "dead_zero_known"
+            entry["confidence"] = 1.0
             entry["reason"] = "0 known entity weights; never contributes to inference"
             buckets["dead_zero_known"].append(entry)
         elif kc == 1:
             entry["priority"] = "P1"
             entry["category"] = "single_entity_known"
+            entry["confidence"] = 1.0
             entry["reason"] = "Only 1 known entity; ~known likelihood smoothing neutralizes separation"
             buckets["single_entity_known"].append(entry)
         elif len(distinct_vals) <= 1 or pos == 0 or neg == 0:
             entry["priority"] = "P1"
             entry["category"] = "zero_variance_multi"
+            entry["confidence"] = 0.95
             entry["reason"] = f"One-sided coverage ({kc} known, pos={pos}, neg={neg}); cannot split entities"
             buckets["zero_variance_multi"].append(entry)
         elif kc < 20:
             entry["priority"] = "P2"
             entry["category"] = "low_coverage_two_sided"
+            entry["confidence"] = 0.85
             entry["reason"] = f"Low coverage ({cov_pct}%) despite having both positive and negative examples"
             buckets["low_coverage_two_sided"].append(entry)
 
@@ -638,6 +653,8 @@ def generate_suggested_corrections(
         nearest = min(DISCRETE_KNOWN_VALUES, key=lambda dv: abs(dv - w))
         weight_normalizations.append({
             "priority": "P2",
+            "category": "weight_normalization",
+            "confidence": round(max(0.7, 1.0 - abs(nearest - w)), 3),
             "entity_id": int(r["entity_id"]),
             "entity_name": e_by_id[int(r["entity_id"])]["name"],
             "question_id": int(r["question_id"]),
@@ -697,6 +714,8 @@ def generate_suggested_corrections(
                 reason = "Real person (Q1 >= 0.75) missing fictional-domain gate; candidate 0.0 for human review"
             backfill_entries.append({
                 "priority": "P0" if len(em) < 25 else "P1",
+                "category": "missing_backfill",
+                "confidence": 0.9 if suggested_val is not None else 0.75,
                 "entity_id": eid,
                 "entity_name": e_by_id[eid]["name"],
                 "question_id": qid,
@@ -739,6 +758,73 @@ def generate_suggested_corrections(
         "missing_knowledge_backfill_queue": backfill_entries,
         "cluster_splitting_questions": cluster_question_suggestions,
     }
+
+
+def detect_inconsistent_patterns(
+    entities: list[dict[str, Any]],
+    questions: list[dict[str, Any]],
+    e_known_map: dict[int, dict[int, float]],
+    dup_questions: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Detect suspicious or conflicting answer patterns strictly for human review."""
+    q_by_id = {q["id"]: q for q in questions}
+    e_by_id = {e["id"]: e for e in entities}
+    findings: list[dict[str, Any]] = []
+
+    fictional_gate_qids = (3, 4, 21, 28, 101, 146, 244, 245)
+    for ent in entities:
+        eid = ent["id"]
+        km = e_known_map[eid]
+        # 1. Real person (Q1 >= 0.75) marked positive for fictional-domain questions
+        if 1 in km and "حقيقية" in q_by_id.get(1, {}).get("text", "") and km[1] >= 0.75:
+            for fq in fictional_gate_qids:
+                if fq in km and km[fq] >= 0.75 and fq in q_by_id:
+                    findings.append({
+                        "priority": "P0",
+                        "category": "inconsistent_pattern",
+                        "confidence": 0.92,
+                        "entity_id": eid,
+                        "entity_name": ent["name"],
+                        "question_ids": [1, fq],
+                        "summary": f"Real person (Q1={km[1]}) marked {km[fq]} on fictional trait Q{fq}",
+                        "reason": f"Q1 ({q_by_id[1]['text']}) conflicts with Q{fq} ({q_by_id[fq]['text']})",
+                    })
+
+        # 2. Explicit male/female contradiction (Q2 vs Q414 if both present)
+        if 2 in km and 414 in km and "ذكر" in q_by_id.get(2, {}).get("text", "") and "أنثى" in q_by_id.get(414, {}).get("text", ""):
+            if (km[2] >= 0.75 and km[414] >= 0.75) or (km[2] <= 0.25 and km[414] <= 0.25):
+                findings.append({
+                    "priority": "P1",
+                    "category": "inconsistent_pattern",
+                    "confidence": 0.95,
+                    "entity_id": eid,
+                    "entity_name": ent["name"],
+                    "question_ids": [2, 414],
+                    "summary": f"Gender polarity mismatch: Q2={km[2]} vs Q414={km[414]}",
+                    "reason": "Both 'male' (Q2) and 'female' (Q414) share same polarity",
+                })
+
+    # 3. Conflicting answers across near-identical duplicate questions (sim >= 0.90)
+    for dq in dup_questions:
+        if dq["stats"]["similarity"] < 0.90 or dq["stats"]["conflicting_known"] == 0:
+            continue
+        k_qid = dq["keep_question_id"]
+        r_qid = dq["retire_question_id"]
+        for eid, km in e_known_map.items():
+            if k_qid in km and r_qid in km and abs(km[k_qid] - km[r_qid]) >= 0.5:
+                findings.append({
+                    "priority": "P1",
+                    "category": "inconsistent_pattern",
+                    "confidence": round(dq["stats"]["similarity"], 3),
+                    "entity_id": eid,
+                    "entity_name": e_by_id[eid]["name"],
+                    "question_ids": [k_qid, r_qid],
+                    "summary": f"Opposing answers on near-duplicate questions: Q{k_qid}={km[k_qid]} vs Q{r_qid}={km[r_qid]}",
+                    "reason": f"Q{k_qid} vs Q{r_qid} (sim={dq['stats']['similarity']}) disagree by >= 0.5",
+                })
+
+    findings.sort(key=lambda f: (f["priority"], -f["confidence"], f["entity_id"], f["question_ids"][0]))
+    return findings
 
 
 def analyze_knowledge_base(db_path: str = DEFAULT_DB_PATH) -> dict[str, Any]:
@@ -790,6 +876,7 @@ def analyze_knowledge_base(db_path: str = DEFAULT_DB_PATH) -> dict[str, Any]:
     suggestions = generate_suggested_corrections(
         entities, questions, weights_rows, e_known_map, q_known_map, hard_entities
     )
+    inconsistent_patterns = detect_inconsistent_patterns(entities, questions, e_known_map, dup_questions)
 
     real_entities = [e for e in entities if _is_real_entity(e_known_map[e["id"]]) is True]
     avg_real_known = (
@@ -818,6 +905,7 @@ def analyze_knowledge_base(db_path: str = DEFAULT_DB_PATH) -> dict[str, Any]:
         "duplicate_questions": dup_questions,
         "poor_coverage_questions": poor_questions,
         "hard_to_distinguish_entities": hard_entities,
+        "inconsistent_patterns": inconsistent_patterns,
         "suggested_corrections": suggestions,
     }
 

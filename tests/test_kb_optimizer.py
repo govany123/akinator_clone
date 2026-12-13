@@ -147,6 +147,15 @@ class TestKnowledgeBaseOptimizer(unittest.TestCase):
             self.assertEqual(wn[0]["current_weight"], 0.2)
             self.assertEqual(wn[0]["suggested_weight"], 0.25)
 
+            # Confidence & category fields present on proposals
+            self.assertIn("inconsistent_patterns", analysis)
+            for p in analysis["duplicate_entities"]:
+                self.assertEqual(p["category"], "duplicate_entity")
+                self.assertTrue(0.0 <= p["confidence"] <= 1.0)
+            for p in analysis["duplicate_questions"]:
+                self.assertEqual(p["category"], "duplicate_question")
+                self.assertTrue(0.0 <= p["confidence"] <= 1.0)
+
             # Markdown report renders required sections with reasons
             md = kb_optimizer.render_markdown_report(analysis)
             for heading in (

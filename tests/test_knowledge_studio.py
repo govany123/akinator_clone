@@ -51,6 +51,8 @@ class TestKnowledgeStudio(unittest.TestCase):
             # Preview duplicate entity merge with transferable weights (7 <- 306 إيرين ييغر)
             preview = ws.preview_entity_merge(7, 306)
             self.assertEqual(preview["stats"]["transferable_count"], 3)
+            self.assertEqual(preview["before_after"]["entities_before"], 304)
+            self.assertEqual(preview["before_after"]["entities_after"], 303)
             transferred_qids = [t["question_id"] for t in preview["transferable_weights"]]
 
             # Approve entity merge on working copy
@@ -58,8 +60,17 @@ class TestKnowledgeStudio(unittest.TestCase):
             self.assertEqual(rev_merge["validation"]["entities"], 303)
             self.assertEqual(rev_merge["validation"]["foreign_key_violations"], 0)
 
-            # Verify transferable weights landed on entity 7
+            # Duplicate approval must be rejected
+            with self.assertRaises(ValueError):
+                ws.apply_entity_merge(7, 306, proposal_key="dup_entity:7:306")
+
+            # Verify transferable weights & detailed entity profile stats
             detail_7 = ws.get_entity_detail(7, filter_state="known")
+            self.assertGreater(detail_7["entity"]["coverage_pct"], 0.0)
+            self.assertEqual(
+                detail_7["entity"]["known_count"] + detail_7["entity"]["unknown_count"],
+                detail_7["entity"]["total_questions"],
+            )
             known_qids_7 = {q["question_id"] for q in detail_7["questions"]}
             for qid in transferred_qids:
                 self.assertIn(qid, known_qids_7)
@@ -164,22 +175,78 @@ class TestKnowledgeStudio(unittest.TestCase):
                 self.assertEqual(an.status_code, 200)
                 self.assertEqual(an.json()["overview"]["entities"], 304)
 
+                props = client.get(
+                    "/api/proposals",
+                    params={
+                        "category": "duplicate_entity",
+                        "priority": "P0",
+                        "status": "pending",
+                        "min_confidence": 0.5,
+                        "sort_by": "confidence_desc",
+                        "page": 1,
+                        "page_size": 5,
+                    },
+                )
+                self.assertEqual(props.status_code, 200)
+                p_data = props.json()
+                self.assertGreater(p_data["total"], 0)
+                self.assertLessEqual(len(p_data["items"]), 5)
+
+                det_filtered = client.get("/api/entities/7", params={"filter_state": "all", "q": "Q1"})
+                self.assertEqual(det_filtered.status_code, 200)
+                self.assertTrue(any(q["question_id"] == 1 for q in det_filtered.json()["questions"]))
+
                 pv = client.get("/api/entities/merge-preview", params={"keep_id": 7, "merge_id": 306})
                 self.assertEqual(pv.status_code, 200)
                 self.assertEqual(pv.json()["stats"]["transferable_count"], 3)
+                self.assertEqual(pv.json()["before_after"]["entities_after"], 303)
 
                 mg = client.post("/api/entities/merge", json={"keep_id": 7, "merge_id": 306})
                 self.assertEqual(mg.status_code, 200)
                 self.assertEqual(mg.json()["validation"]["entities"], 303)
 
+                # Reject another proposal AFTER rev mg, then verify rollback restores BOTH data & decisions
+                rej = client.post(
+                    "/api/proposals/reject",
+                    json={"proposal_key": "dup_entity:275:50", "category": "duplicate_entity"},
+                )
+                self.assertEqual(rej.status_code, 200)
+
+                bm = client.post("/api/benchmark", json={"trials": 15, "seed": 42})
+                self.assertEqual(bm.status_code, 200)
+                bm_json = bm.json()
+                self.assertEqual(bm_json["trials"], 15)
+                self.assertFalse(bm_json["is_stale"])
+                self.assertIn("by_category", bm_json["working"])
+
                 rb = client.post("/api/rollback", json={"revision_id": mg.json()["revision_id"]})
                 self.assertEqual(rb.status_code, 200)
                 self.assertEqual(rb.json()["validation"]["entities"], 304)
+
+                # Post-rollback: 275:50 decision is reverted to pending and benchmark becomes stale
+                props_after_rb = client.get(
+                    "/api/proposals",
+                    params={"category": "duplicate_entity", "status": "pending", "q": "50"},
+                )
+                self.assertEqual(props_after_rb.status_code, 200)
+                self.assertTrue(any(p["merge_entity_id"] == 50 for p in props_after_rb.json()["items"]))
+                bm_stale = client.get("/api/benchmark")
+                self.assertTrue(bm_stale.json()["is_stale"])
 
                 out_file = os.path.join(td, "via_api.db")
                 exp = client.post("/api/export", json={"output_path": out_file})
                 self.assertEqual(exp.status_code, 200)
                 self.assertTrue(os.path.exists(out_file))
+
+            # Interrupted mid-mutation operation must roll back working.db & leave state untouched
+            rev_before = ws.get_status()["revision_count"]
+            def _boom(_conn):
+                _conn.execute("DELETE FROM weights WHERE entity_id = 7")
+                raise RuntimeError("simulated interruption")
+            with self.assertRaises(RuntimeError):
+                ws._run_mutating_op(action="test_fail", summary="should revert", fn=_boom)
+            self.assertEqual(ws.get_status()["revision_count"], rev_before)
+            self.assertGreater(ws.get_entity_detail(7)["entity"]["known_count"], 0)
 
             # Refuses non-loopback binding
             with self.assertRaises(ValueError):
