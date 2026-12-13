@@ -33,3 +33,4 @@ database_before_v3_*.db
 .mypy_cache/
 *.egg-info/
 .vercel/
+.studio_workspace/
