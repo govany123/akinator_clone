@@ -32,3 +32,4 @@ database_before_v3_*.db
 .pytest_cache/
 .mypy_cache/
 *.egg-info/
+.vercel/
