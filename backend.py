@@ -15,6 +15,7 @@ from game_service import (
     GameService,
     KnowledgeBaseCache,
 )
+from knowledge_lab import KnowledgeLabService
 from knowledge_review import KnowledgeReviewService
 from proposal_service import ProposalService
 from repositories import UnitOfWork
@@ -29,6 +30,7 @@ class BackendContainer:
     game_service: GameService
     proposal_service: ProposalService
     review_service: KnowledgeReviewService
+    lab_service: KnowledgeLabService
 
     def open_uow(self) -> UnitOfWork:
         return self.uow_factory()
@@ -60,12 +62,17 @@ def build_backend(
         uow_factory=uow_factory,
         on_kb_changed=cache.invalidate,
     )
+    lab_svc = KnowledgeLabService(
+        uow_factory=uow_factory,
+        on_kb_changed=cache.invalidate,
+    )
     return BackendContainer(
         uow_factory=uow_factory,
         kb_cache=cache,
         game_service=game_svc,
         proposal_service=proposal_svc,
         review_service=review_svc,
+        lab_service=lab_svc,
     )
 
 

@@ -169,6 +169,47 @@ class SQLiteKnowledgeBaseRepository:
             )
         return [{"id": int(r[0]), "name": str(r[1]), "description": str(r[2])} for r in rows]
 
+    def list_entity_weights(self, entity_id: int) -> list[dict[str, Any]]:
+        has_state = "state" in _table_columns(self._client, "weights")
+        if has_state:
+            rows = self._client.fetchall(
+                "SELECT question_id, weight, count, COALESCE(state, 'unknown') "
+                "FROM weights WHERE entity_id = ? ORDER BY question_id ASC",
+                (int(entity_id),),
+            )
+            return [
+                {
+                    "question_id": int(r[0]),
+                    "weight": float(r[1]) if r[1] is not None else None,
+                    "count": int(r[2]) if r[2] is not None else 0,
+                    "state": str(r[3]),
+                }
+                for r in rows
+            ]
+        rows = self._client.fetchall(
+            "SELECT question_id, weight, count FROM weights WHERE entity_id = ? ORDER BY question_id ASC",
+            (int(entity_id),),
+        )
+        return [
+            {
+                "question_id": int(r[0]),
+                "weight": float(r[1]) if r[1] is not None else None,
+                "count": int(r[2]) if r[2] is not None else 0,
+                "state": "known" if (r[1] is not None and float(r[1]) != 0.5) else "unknown",
+            }
+            for r in rows
+        ]
+
+    def get_weight_state_counts(self) -> dict[str, int]:
+        has_state = "state" in _table_columns(self._client, "weights")
+        if not has_state:
+            row = self._client.fetchone("SELECT COUNT(*) FROM weights")
+            return {"known": int(row[0]) if row is not None else 0}
+        rows = self._client.fetchall(
+            "SELECT COALESCE(state, 'NULL'), COUNT(*) FROM weights GROUP BY state"
+        )
+        return {str(r[0]): int(r[1]) for r in rows}
+
 
 class SQLiteGameSessionRepository:
     """SQLite implementation of GameSessionRepository using SqlClient."""
@@ -966,6 +1007,12 @@ class SQLiteReviewAuditRepository:
             (int(entity_id), int(question_id), float(weight), int(count), state),
         )
 
+    def delete_verified_weight(self, entity_id: int, question_id: int) -> None:
+        self._client.run(
+            "DELETE FROM weights WHERE entity_id = ? AND question_id = ?",
+            (int(entity_id), int(question_id)),
+        )
+
     def insert_verified_entity(self, name: str, description: str) -> int:
         res = self._client.run(
             "INSERT INTO entities(name, description) VALUES (?, ?)",
@@ -1099,6 +1146,80 @@ class SQLiteReviewAuditRepository:
                 "UPDATE kb_meta SET version = version + 1, updated_at = ? WHERE id = 1",
                 (ts,),
             )
+
+    @staticmethod
+    def _decode_audit_row(row: Any) -> dict[str, Any]:
+        def _parse_json(raw: Any) -> Any:
+            if raw is None:
+                return None
+            if isinstance(raw, (dict, list)):
+                return raw
+            try:
+                return json.loads(str(raw))
+            except (ValueError, TypeError):
+                return str(raw)
+
+        return {
+            "id": int(row[0]),
+            "action": str(row[1]),
+            "target_type": str(row[2]),
+            "target_id": str(row[3]),
+            "target_label": str(row[4] or ""),
+            "old_value": _parse_json(row[5]),
+            "new_value": _parse_json(row[6]),
+            "proposal_id": int(row[7]) if row[7] is not None else None,
+            "note": "" if row[8] is None else str(row[8]),
+            "created_at": str(row[9]),
+        }
+
+    def list_audit_log(
+        self,
+        *,
+        limit: int = 100,
+        target_type: str | None = None,
+        target_id_prefix: str | None = None,
+    ) -> list[dict[str, Any]]:
+        if not _has_table(self._client, "knowledge_audit_log"):
+            return []
+        capped = max(1, min(int(limit), 500))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if target_type is not None:
+            clauses.append("target_type = ?")
+            params.append(target_type)
+        if target_id_prefix is not None:
+            clauses.append("target_id LIKE ?")
+            params.append(f"{target_id_prefix}%")
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(capped)
+        rows = self._client.fetchall(
+            f"""
+            SELECT id, action, target_type, target_id, target_label_snapshot,
+                   old_value, new_value, proposal_id, note, created_at
+            FROM knowledge_audit_log
+            {where}
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            tuple(params),
+        )
+        return [self._decode_audit_row(r) for r in rows]
+
+    def get_audit_entry(self, audit_id: int) -> dict[str, Any] | None:
+        if not _has_table(self._client, "knowledge_audit_log"):
+            return None
+        row = self._client.fetchone(
+            """
+            SELECT id, action, target_type, target_id, target_label_snapshot,
+                   old_value, new_value, proposal_id, note, created_at
+            FROM knowledge_audit_log
+            WHERE id = ?
+            """,
+            (int(audit_id),),
+        )
+        if not row:
+            return None
+        return self._decode_audit_row(row)
 
 
 class SQLiteUnitOfWork:

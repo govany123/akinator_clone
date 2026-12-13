@@ -15,7 +15,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
-from typing import Any
+from typing import Any, Sequence
 
 DISCRETE_KNOWN_VALUES: tuple[float, ...] = (0.0, 0.25, 0.75, 1.0)
 DEFAULT_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "database.db")
@@ -633,7 +633,7 @@ def detect_hard_to_distinguish_entities(
 def generate_suggested_corrections(
     entities: list[dict[str, Any]],
     questions: list[dict[str, Any]],
-    weights_rows: list[sqlite3.Row],
+    weights_rows: Sequence[Any] | None,
     e_known_map: dict[int, dict[int, float]],
     q_known_map: dict[int, dict[int, float]],
     hard_to_distinguish: dict[str, Any],
@@ -644,25 +644,52 @@ def generate_suggested_corrections(
 
     # 1. Non-discrete known weights -> snap proposal to nearest UI value
     weight_normalizations: list[dict[str, Any]] = []
-    for r in weights_rows:
-        if r["state"] != "known" or r["weight"] is None:
-            continue
-        w = float(r["weight"])
-        if any(abs(w - dv) < 1e-6 or abs(w - 0.5) < 1e-6 for dv in DISCRETE_KNOWN_VALUES):
-            continue
-        nearest = min(DISCRETE_KNOWN_VALUES, key=lambda dv: abs(dv - w))
-        weight_normalizations.append({
-            "priority": "P2",
-            "category": "weight_normalization",
-            "confidence": round(max(0.7, 1.0 - abs(nearest - w)), 3),
-            "entity_id": int(r["entity_id"]),
-            "entity_name": e_by_id[int(r["entity_id"])]["name"],
-            "question_id": int(r["question_id"]),
-            "question_text": q_by_id[int(r["question_id"])]["text"],
-            "current_weight": round(w, 4),
-            "suggested_weight": nearest,
-            "reason": "Non-discrete legacy weight outside UI scale {0.0, 0.25, 0.75, 1.0}; prevents exact 0.98 match likelihood",
-        })
+    if weights_rows is not None:
+        for r in weights_rows:
+            if isinstance(r, tuple):
+                eid, qid, raw_w = int(r[0]), int(r[1]), r[2]
+                if raw_w is None:
+                    continue
+                w = float(raw_w)
+            else:
+                if r["state"] != "known" or r["weight"] is None:
+                    continue
+                eid = int(r["entity_id"])
+                qid = int(r["question_id"])
+                w = float(r["weight"])
+            if any(abs(w - dv) < 1e-6 or abs(w - 0.5) < 1e-6 for dv in DISCRETE_KNOWN_VALUES):
+                continue
+            nearest = min(DISCRETE_KNOWN_VALUES, key=lambda dv: abs(dv - w))
+            weight_normalizations.append({
+                "priority": "P2",
+                "category": "weight_normalization",
+                "confidence": round(max(0.7, 1.0 - abs(nearest - w)), 3),
+                "entity_id": eid,
+                "entity_name": e_by_id[eid]["name"],
+                "question_id": qid,
+                "question_text": q_by_id[qid]["text"],
+                "current_weight": round(w, 4),
+                "suggested_weight": nearest,
+                "reason": "Non-discrete legacy weight outside UI scale {0.0, 0.25, 0.75, 1.0}; prevents exact 0.98 match likelihood",
+            })
+    else:
+        for eid, km in e_known_map.items():
+            for qid, w in km.items():
+                if any(abs(w - dv) < 1e-6 or abs(w - 0.5) < 1e-6 for dv in DISCRETE_KNOWN_VALUES):
+                    continue
+                nearest = min(DISCRETE_KNOWN_VALUES, key=lambda dv: abs(dv - w))
+                weight_normalizations.append({
+                    "priority": "P2",
+                    "category": "weight_normalization",
+                    "confidence": round(max(0.7, 1.0 - abs(nearest - w)), 3),
+                    "entity_id": eid,
+                    "entity_name": e_by_id[eid]["name"],
+                    "question_id": qid,
+                    "question_text": q_by_id[qid]["text"],
+                    "current_weight": round(w, 4),
+                    "suggested_weight": nearest,
+                    "reason": "Non-discrete legacy weight outside UI scale {0.0, 0.25, 0.75, 1.0}; prevents exact 0.98 match likelihood",
+                })
     weight_normalizations.sort(key=lambda x: (x["entity_id"], x["question_id"]))
 
     # 2. High-coverage two-sided questions prioritizing real-person discrimination
@@ -827,6 +854,79 @@ def detect_inconsistent_patterns(
     return findings
 
 
+def analyze_snapshot(
+    entities: list[dict[str, Any]],
+    questions: list[dict[str, Any]],
+    known_weights: Sequence[tuple[int, int, float]],
+    *,
+    state_counts: dict[str, int] | None = None,
+    total_weight_rows: int | None = None,
+    source_label: str = "snapshot",
+    integrity: str = "ok",
+    fk_violations: int = 0,
+) -> dict[str, Any]:
+    """Run all read-only quality analyses against an in-memory knowledge snapshot."""
+    e_known_map: dict[int, dict[int, float]] = defaultdict(dict)
+    q_known_map: dict[int, dict[int, float]] = defaultdict(dict)
+
+    filtered_known: list[tuple[int, int, float]] = []
+    for raw_eid, raw_qid, raw_w in known_weights:
+        eid, qid, w = int(raw_eid), int(raw_qid), float(raw_w)
+        if w != 0.5:
+            e_known_map[eid][qid] = w
+            q_known_map[qid][eid] = w
+            filtered_known.append((eid, qid, w))
+
+    e_count = len(entities)
+    q_count = len(questions)
+    resolved_states = dict(sorted((state_counts or {"known": len(filtered_known)}).items()))
+    w_count = int(total_weight_rows) if total_weight_rows is not None else sum(resolved_states.values())
+
+    dup_entities = detect_duplicate_entities(entities, e_known_map)
+    dup_pair_set = {
+        (min(p["keep_entity_id"], p["merge_entity_id"]), max(p["keep_entity_id"], p["merge_entity_id"]))
+        for p in dup_entities
+    }
+    dup_questions = detect_duplicate_questions(questions, q_known_map)
+    poor_questions = detect_poor_coverage_questions(questions, q_known_map, e_count)
+    hard_entities = detect_hard_to_distinguish_entities(entities, e_known_map, dup_pair_set)
+    suggestions = generate_suggested_corrections(
+        entities, questions, filtered_known, e_known_map, q_known_map, hard_entities
+    )
+    inconsistent_patterns = detect_inconsistent_patterns(entities, questions, e_known_map, dup_questions)
+
+    real_entities = [e for e in entities if _is_real_entity(e_known_map[e["id"]]) is True]
+    avg_real_known = (
+        round(sum(len(e_known_map[e["id"]]) for e in real_entities) / len(real_entities), 2)
+        if real_entities
+        else 0.0
+    )
+    avg_all_known = round(sum(len(e_known_map[e["id"]]) for e in entities) / e_count, 2) if e_count else 0.0
+
+    return {
+        "database": source_label,
+        "safety": {"read_only_enforced": True, "auto_applied_changes": 0},
+        "overview": {
+            "integrity": integrity,
+            "foreign_key_violations": fk_violations,
+            "entities": e_count,
+            "real_person_entities": len(real_entities),
+            "questions": q_count,
+            "weight_rows": w_count,
+            "missing_pairs": max(0, e_count * q_count - w_count),
+            "weight_states": resolved_states,
+            "avg_known_per_entity": avg_all_known,
+            "avg_known_per_real_entity": avg_real_known,
+        },
+        "duplicate_entities": dup_entities,
+        "duplicate_questions": dup_questions,
+        "poor_coverage_questions": poor_questions,
+        "hard_to_distinguish_entities": hard_entities,
+        "inconsistent_patterns": inconsistent_patterns,
+        "suggested_corrections": suggestions,
+    }
+
+
 def analyze_knowledge_base(db_path: str = DEFAULT_DB_PATH) -> dict[str, Any]:
     """Run all read-only quality analyses on the given SQLite database path."""
     conn = _open_readonly_sqlite(db_path)
@@ -847,67 +947,26 @@ def analyze_knowledge_base(db_path: str = DEFAULT_DB_PATH) -> dict[str, Any]:
     finally:
         conn.close()
 
-    e_known_map: dict[int, dict[int, float]] = defaultdict(dict)
-    q_known_map: dict[int, dict[int, float]] = defaultdict(dict)
     state_counts: Counter[str] = Counter()
-
+    known_weights: list[tuple[int, int, float]] = []
     for r in weights_rows:
         st = "NULL" if r["state"] is None else str(r["state"])
         state_counts[st] += 1
         if st == "known" and r["weight"] is not None:
             w = float(r["weight"])
             if w != 0.5:
-                eid, qid = int(r["entity_id"]), int(r["question_id"])
-                e_known_map[eid][qid] = w
-                q_known_map[qid][eid] = w
+                known_weights.append((int(r["entity_id"]), int(r["question_id"]), w))
 
-    e_count = len(entities)
-    q_count = len(questions)
-    w_count = len(weights_rows)
-
-    dup_entities = detect_duplicate_entities(entities, e_known_map)
-    dup_pair_set = {
-        (min(p["keep_entity_id"], p["merge_entity_id"]), max(p["keep_entity_id"], p["merge_entity_id"]))
-        for p in dup_entities
-    }
-    dup_questions = detect_duplicate_questions(questions, q_known_map)
-    poor_questions = detect_poor_coverage_questions(questions, q_known_map, e_count)
-    hard_entities = detect_hard_to_distinguish_entities(entities, e_known_map, dup_pair_set)
-    suggestions = generate_suggested_corrections(
-        entities, questions, weights_rows, e_known_map, q_known_map, hard_entities
+    return analyze_snapshot(
+        entities,
+        questions,
+        known_weights,
+        state_counts=dict(state_counts),
+        total_weight_rows=len(weights_rows),
+        source_label=os.path.abspath(db_path),
+        integrity=integrity,
+        fk_violations=fk_violations,
     )
-    inconsistent_patterns = detect_inconsistent_patterns(entities, questions, e_known_map, dup_questions)
-
-    real_entities = [e for e in entities if _is_real_entity(e_known_map[e["id"]]) is True]
-    avg_real_known = (
-        round(sum(len(e_known_map[e["id"]]) for e in real_entities) / len(real_entities), 2)
-        if real_entities
-        else 0.0
-    )
-    avg_all_known = round(sum(len(e_known_map[e["id"]]) for e in entities) / e_count, 2) if e_count else 0.0
-
-    return {
-        "database": os.path.abspath(db_path),
-        "safety": {"read_only_enforced": True, "auto_applied_changes": 0},
-        "overview": {
-            "integrity": integrity,
-            "foreign_key_violations": fk_violations,
-            "entities": e_count,
-            "real_person_entities": len(real_entities),
-            "questions": q_count,
-            "weight_rows": w_count,
-            "missing_pairs": max(0, e_count * q_count - w_count),
-            "weight_states": dict(sorted(state_counts.items())),
-            "avg_known_per_entity": avg_all_known,
-            "avg_known_per_real_entity": avg_real_known,
-        },
-        "duplicate_entities": dup_entities,
-        "duplicate_questions": dup_questions,
-        "poor_coverage_questions": poor_questions,
-        "hard_to_distinguish_entities": hard_entities,
-        "inconsistent_patterns": inconsistent_patterns,
-        "suggested_corrections": suggestions,
-    }
 
 
 def render_markdown_report(analysis: dict[str, Any]) -> str:

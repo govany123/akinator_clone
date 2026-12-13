@@ -1,5 +1,6 @@
 import { FormEvent, useCallback, useEffect, useState } from "react";
-import { CheckCircle2, Lock, LogOut, RefreshCw, Shield, XCircle } from "lucide-react";
+import { CheckCircle2, FlaskConical, Lock, LogOut, RefreshCw, Shield, XCircle } from "lucide-react";
+import KnowledgeLab from "./KnowledgeLab";
 import {
   AdminApiError,
   fetchAdminOverview,
@@ -21,6 +22,7 @@ import type {
   WeightProposalItem,
 } from "./types";
 
+type AdminSection = "proposals" | "lab";
 type AdminTab = "entities" | "questions" | "weights";
 
 export default function App() {
@@ -29,6 +31,7 @@ export default function App() {
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ text: string; isError: boolean } | null>(null);
+  const [section, setSection] = useState<AdminSection>("proposals");
   const [activeTab, setActiveTab] = useState<AdminTab>("entities");
 
   const [overview, setOverview] = useState<AdminOverview | null>(null);
@@ -289,7 +292,33 @@ export default function App() {
         </section>
       )}
 
-      <div className="tabs" role="tablist">
+      <div className="mode-switch" role="navigation" aria-label="أقسام الإدارة">
+        <button
+          type="button"
+          className={`tab ${section === "proposals" ? "active" : ""}`}
+          onClick={() => setSection("proposals")}
+        >
+          مراجعة المقترحات ({entityProposals.length + questionProposals.length + weightProposals.length})
+        </button>
+        <button
+          type="button"
+          className={`tab ${section === "lab" ? "active" : ""}`}
+          onClick={() => setSection("lab")}
+        >
+          <FlaskConical size={15} style={{ marginLeft: 6, verticalAlign: "middle" }} />
+          مختبر المعرفة (Knowledge Lab)
+        </button>
+      </div>
+
+      {section === "lab" ? (
+        <KnowledgeLab
+          onError={handleApiError}
+          onNotice={(text, isError = false) => setNotice({ text, isError })}
+          onKnowledgeChanged={loadDashboardData}
+        />
+      ) : (
+        <>
+          <div className="tabs" role="tablist">
         <button
           type="button"
           role="tab"
@@ -454,6 +483,8 @@ export default function App() {
             ))
           )}
         </section>
+      )}
+        </>
       )}
     </main>
   );

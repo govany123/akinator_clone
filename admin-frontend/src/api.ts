@@ -2,6 +2,13 @@ import type {
   AdminOverview,
   AdminSessionResponse,
   EntityProposalItem,
+  GeminiParseResponse,
+  GeminiPromptResponse,
+  LabCorrectionInput,
+  LabEntityAnswersResponse,
+  LabEntitySummary,
+  LabHistoryItem,
+  LabQualityReport,
   QuestionProposalItem,
   WeightProposalItem,
 } from "./types";
@@ -171,4 +178,81 @@ export function reviewWeightProposal(
     method: "POST",
     body: JSON.stringify(payload),
   });
+}
+
+export function searchLabEntities(
+  query = "",
+  limit = 30,
+): Promise<{ items: LabEntitySummary[]; count: number }> {
+  return adminRequest<{ items: LabEntitySummary[]; count: number }>(
+    `/api/admin/lab/entities?q=${encodeURIComponent(query)}&limit=${encodeURIComponent(String(limit))}`,
+  );
+}
+
+export function fetchLabEntityAnswers(
+  entityId: number,
+  filter: "all" | "missing" | "suspicious" | "known" = "all",
+  query = "",
+): Promise<LabEntityAnswersResponse> {
+  return adminRequest<LabEntityAnswersResponse>(
+    `/api/admin/lab/entities/${entityId}/answers?filter=${encodeURIComponent(filter)}&q=${encodeURIComponent(query)}`,
+  );
+}
+
+export function buildGeminiPrompt(payload: {
+  mode: "entity" | "selected_questions" | "batch_entities";
+  entity_id?: number;
+  entity_ids?: number[];
+  question_ids?: number[];
+  include_existing?: boolean;
+  max_questions?: number;
+}): Promise<GeminiPromptResponse> {
+  return adminRequest<GeminiPromptResponse>("/api/admin/lab/gemini/prompt", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function parseGeminiResponse(rawText: string): Promise<GeminiParseResponse> {
+  return adminRequest<GeminiParseResponse>("/api/admin/lab/gemini/parse", {
+    method: "POST",
+    body: JSON.stringify({ raw_text: rawText }),
+  });
+}
+
+export function applyLabCorrections(
+  corrections: LabCorrectionInput[],
+  reviewerNote = "",
+): Promise<{ applied_count: number; kb_version: number }> {
+  return adminRequest<{ applied_count: number; kb_version: number }>("/api/admin/lab/corrections/apply", {
+    method: "POST",
+    body: JSON.stringify({ corrections, reviewer_note: reviewerNote }),
+  });
+}
+
+export function fetchLabQualityReport(): Promise<LabQualityReport> {
+  return adminRequest<LabQualityReport>("/api/admin/lab/quality");
+}
+
+export function fetchLabHistory(
+  limit = 100,
+  entityId?: number,
+): Promise<{ items: LabHistoryItem[]; count: number }> {
+  const entPart = entityId !== undefined ? `&entity_id=${encodeURIComponent(String(entityId))}` : "";
+  return adminRequest<{ items: LabHistoryItem[]; count: number }>(
+    `/api/admin/lab/history?limit=${encodeURIComponent(String(limit))}${entPart}`,
+  );
+}
+
+export function rollbackLabChange(
+  auditId: number,
+  note = "",
+): Promise<{ status: string; audit_id: number; kb_version: number }> {
+  return adminRequest<{ status: string; audit_id: number; kb_version: number }>(
+    `/api/admin/lab/history/${auditId}/rollback`,
+    {
+      method: "POST",
+      body: JSON.stringify({ note }),
+    },
+  );
 }

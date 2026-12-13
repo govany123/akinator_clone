@@ -58,6 +58,7 @@ DEFAULT_DEV_DB_PATH = DEFAULT_DESKTOP_TEST_DB_PATH
 DEFAULT_ENTITY_SEARCH_LIMIT = 20
 MAX_ENTITY_SEARCH_LIMIT = 50
 MAX_REQUEST_BODY_BYTES = 16384
+ADMIN_LAB_MAX_BODY_BYTES = 262144
 DEFAULT_RATE_LIMIT_RPM = 120
 DEFAULT_DEV_CORS_ORIGINS: tuple[str, ...] = (
     "http://localhost:5173",
@@ -403,6 +404,44 @@ class WeightProposalReviewRequest(BaseModel):
     mark_not_applicable: bool = False
 
 
+class GeminiPromptRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mode: Literal["entity", "selected_questions", "batch_entities"]
+    entity_id: int | None = None
+    entity_ids: list[int] | None = None
+    question_ids: list[int] | None = None
+    include_existing: bool = True
+    max_questions: int = Field(default=30, ge=1, le=80)
+
+
+class GeminiParseRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    raw_text: str = Field(..., min_length=1, max_length=250_000)
+
+
+class LabCorrectionItemRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    entity_id: int
+    question_id: int
+    answer: str | float
+    source: Literal["manual_edit", "gemini_import", "quality_suggestion"] = "manual_edit"
+    evidence: str = Field(default="", max_length=1000)
+    source_urls: list[str] = Field(default_factory=list, max_length=10)
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    note: str = Field(default="", max_length=500)
+
+
+class LabApplyCorrectionsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    corrections: list[LabCorrectionItemRequest] = Field(..., min_length=1, max_length=100)
+    reviewer_note: str = Field(default="", max_length=500)
+
+
+class LabRollbackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    note: str = Field(default="", max_length=500)
+
+
 def _raise_review_error(exc: ValueError) -> None:
     msg = str(exc)
     if "not found" in msg.lower():
@@ -502,10 +541,15 @@ def create_app(
     async def _guard_api_requests(request: Request, call_next: Callable[[Request], Any]) -> Any:
         path = request.url.path
         if path.startswith("/api/") and request.method != "OPTIONS":
+            limit_bytes = (
+                max(max_body_bytes, ADMIN_LAB_MAX_BODY_BYTES)
+                if path.startswith("/api/admin/lab/")
+                else max_body_bytes
+            )
             content_len = request.headers.get("content-length")
             if content_len is not None:
                 try:
-                    if int(content_len) > max_body_bytes:
+                    if int(content_len) > limit_bytes:
                         return JSONResponse(
                             status_code=413,
                             content={"detail": "Request payload too large"},
@@ -517,7 +561,7 @@ def create_app(
                     )
             if request.method in ("POST", "PUT", "PATCH"):
                 body = await request.body()
-                if len(body) > max_body_bytes:
+                if len(body) > limit_bytes:
                     return JSONResponse(
                         status_code=413,
                         content={"detail": "Request payload too large"},
@@ -888,6 +932,109 @@ def create_app(
                     mark_not_applicable=payload.mark_not_applicable,
                 )
                 return {"status": res_status, "proposal_id": proposal_id}
+            except ValueError as exc:
+                _raise_review_error(exc)
+                raise
+
+        @app.get("/api/admin/lab/entities", include_in_schema=False)
+        def admin_lab_entities(
+            q: str = Query(default="", max_length=MAX_ENTITY_NAME_LEN),
+            limit: int = Query(default=30, ge=1, le=100),
+            _session: dict[str, Any] = Depends(require_admin_session),
+            container: BackendContainer = Depends(get_backend),
+        ) -> dict[str, Any]:
+            items = container.lab_service.search_entities(query=q, limit=limit)
+            return {"items": items, "count": len(items)}
+
+        @app.get("/api/admin/lab/entities/{entity_id}/answers", include_in_schema=False)
+        def admin_lab_entity_answers(
+            entity_id: int,
+            filter_mode: Literal["all", "missing", "suspicious", "known"] = Query(
+                default="all", alias="filter"
+            ),
+            q: str = Query(default="", max_length=MAX_QUESTION_TEXT_LEN),
+            _session: dict[str, Any] = Depends(require_admin_session),
+            container: BackendContainer = Depends(get_backend),
+        ) -> dict[str, Any]:
+            try:
+                return container.lab_service.get_entity_answers(
+                    entity_id, filter_mode=filter_mode, query=q
+                )
+            except ValueError as exc:
+                _raise_review_error(exc)
+                raise
+
+        @app.post("/api/admin/lab/gemini/prompt", include_in_schema=False)
+        def admin_lab_gemini_prompt(
+            payload: GeminiPromptRequest,
+            _session: dict[str, Any] = Depends(require_admin_csrf),
+            container: BackendContainer = Depends(get_backend),
+        ) -> dict[str, Any]:
+            try:
+                return container.lab_service.build_gemini_prompt(
+                    mode=payload.mode,
+                    entity_id=payload.entity_id,
+                    entity_ids=payload.entity_ids,
+                    question_ids=payload.question_ids,
+                    include_existing=payload.include_existing,
+                    max_questions=payload.max_questions,
+                )
+            except ValueError as exc:
+                _raise_review_error(exc)
+                raise
+
+        @app.post("/api/admin/lab/gemini/parse", include_in_schema=False)
+        def admin_lab_gemini_parse(
+            payload: GeminiParseRequest,
+            _session: dict[str, Any] = Depends(require_admin_csrf),
+            container: BackendContainer = Depends(get_backend),
+        ) -> dict[str, Any]:
+            try:
+                return container.lab_service.parse_and_validate_gemini_response(payload.raw_text)
+            except ValueError as exc:
+                _raise_review_error(exc)
+                raise
+
+        @app.post("/api/admin/lab/corrections/apply", include_in_schema=False)
+        def admin_lab_apply_corrections(
+            payload: LabApplyCorrectionsRequest,
+            _session: dict[str, Any] = Depends(require_admin_csrf),
+            container: BackendContainer = Depends(get_backend),
+        ) -> dict[str, Any]:
+            try:
+                return container.lab_service.apply_corrections(
+                    [c.model_dump() for c in payload.corrections],
+                    reviewer_note=payload.reviewer_note,
+                )
+            except ValueError as exc:
+                _raise_review_error(exc)
+                raise
+
+        @app.get("/api/admin/lab/quality", include_in_schema=False)
+        def admin_lab_quality(
+            _session: dict[str, Any] = Depends(require_admin_session),
+            container: BackendContainer = Depends(get_backend),
+        ) -> dict[str, Any]:
+            return container.lab_service.get_quality_report()
+
+        @app.get("/api/admin/lab/history", include_in_schema=False)
+        def admin_lab_history(
+            limit: int = Query(default=100, ge=1, le=500),
+            entity_id: int | None = Query(default=None),
+            _session: dict[str, Any] = Depends(require_admin_session),
+            container: BackendContainer = Depends(get_backend),
+        ) -> dict[str, Any]:
+            return container.lab_service.list_history(limit=limit, entity_id=entity_id)
+
+        @app.post("/api/admin/lab/history/{audit_id}/rollback", include_in_schema=False)
+        def admin_lab_rollback(
+            audit_id: int,
+            payload: LabRollbackRequest,
+            _session: dict[str, Any] = Depends(require_admin_csrf),
+            container: BackendContainer = Depends(get_backend),
+        ) -> dict[str, Any]:
+            try:
+                return container.lab_service.rollback_change(audit_id, note=payload.note)
             except ValueError as exc:
                 _raise_review_error(exc)
                 raise

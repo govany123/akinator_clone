@@ -38,6 +38,10 @@ class KnowledgeBaseRepository(Protocol):
 
     def search_entities(self, query: str = "", limit: int = 20) -> list[dict[str, Any]]: ...
 
+    def list_entity_weights(self, entity_id: int) -> list[dict[str, Any]]: ...
+
+    def get_weight_state_counts(self) -> dict[str, int]: ...
+
 
 @runtime_checkable
 class GameSessionRepository(Protocol):
@@ -212,6 +216,8 @@ class ReviewAuditRepository(Protocol):
         state: str,
     ) -> None: ...
 
+    def delete_verified_weight(self, entity_id: int, question_id: int) -> None: ...
+
     def insert_verified_entity(self, name: str, description: str) -> int: ...
 
     def resolve_entity_proposal(
@@ -254,6 +260,16 @@ class ReviewAuditRepository(Protocol):
         bump_version: bool,
         created_at: str,
     ) -> None: ...
+
+    def list_audit_log(
+        self,
+        *,
+        limit: int = 100,
+        target_type: str | None = None,
+        target_id_prefix: str | None = None,
+    ) -> list[dict[str, Any]]: ...
+
+    def get_audit_entry(self, audit_id: int) -> dict[str, Any] | None: ...
 
 
 @runtime_checkable
