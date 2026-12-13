@@ -408,7 +408,14 @@ def create_app(
             resolved_db_path = resolve_db_path(None, allow_production_db=allow_production_db)
             container = build_sqlite_backend(resolved_db_path)
 
-    app = FastAPI(title="Akinator Clone API", version="0.1.0")
+    prod = is_production_env()
+    app = FastAPI(
+        title="Akinator Clone API",
+        version="0.1.0",
+        docs_url=None if prod else "/docs",
+        redoc_url=None if prod else "/redoc",
+        openapi_url=None if prod else "/openapi.json",
+    )
     app.state.backend = container
     app.state.db_path = resolved_db_path
     _register_exception_handlers(app)
