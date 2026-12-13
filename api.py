@@ -1,18 +1,30 @@
 """FastAPI application factory and core JSON game lifecycle endpoints."""
 from __future__ import annotations
 
+from collections import defaultdict, deque
+import hashlib
 import math
 import os
-from typing import Any, Callable, Literal
+import secrets
+import time
+from typing import Any, Callable, Literal, Sequence
 
 from fastapi import Depends, FastAPI, Query, Request, status
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from backend import BackendContainer, build_backend, build_sqlite_backend
+from backend import (
+    BackendContainer,
+    build_backend,
+    build_backend_from_env,
+    build_sqlite_backend,
+    is_production_env,
+)
 from db import (
     DEFAULT_DB_PATH,
     DEFAULT_DESKTOP_TEST_DB_PATH,
+    DatabaseConfigurationError,
     DatabaseError,
     OperationalLockError,
 )
@@ -35,6 +47,12 @@ DB_PATH_ENV_VAR = "AKINATOR_DB_PATH"
 DEFAULT_DEV_DB_PATH = DEFAULT_DESKTOP_TEST_DB_PATH
 DEFAULT_ENTITY_SEARCH_LIMIT = 20
 MAX_ENTITY_SEARCH_LIMIT = 50
+MAX_REQUEST_BODY_BYTES = 16384
+DEFAULT_RATE_LIMIT_RPM = 120
+DEFAULT_DEV_CORS_ORIGINS: tuple[str, ...] = (
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+)
 
 
 class AnswerRequest(BaseModel):
@@ -272,6 +290,62 @@ def get_backend(request: Request) -> BackendContainer:
     return request.app.state.backend
 
 
+def resolve_cors_origins(cors_origins: Sequence[str] | None = None) -> list[str]:
+    """Resolve explicit CORS origins from argument or AKINATOR_CORS_ORIGINS env var."""
+    if cors_origins is not None:
+        return [o.strip().rstrip("/") for o in cors_origins if isinstance(o, str) and o.strip()]
+    raw = (os.environ.get("AKINATOR_CORS_ORIGINS") or "").strip()
+    if raw:
+        return [item.strip().rstrip("/") for item in raw.split(",") if item.strip()]
+    if not is_production_env():
+        return list(DEFAULT_DEV_CORS_ORIGINS)
+    return []
+
+
+def resolve_rate_limit_rpm(rate_limit_rpm: int | None = None) -> int:
+    if rate_limit_rpm is not None:
+        return max(0, int(rate_limit_rpm))
+    raw = (os.environ.get("AKINATOR_RATE_LIMIT_RPM") or "").strip()
+    if not raw:
+        return DEFAULT_RATE_LIMIT_RPM
+    try:
+        return max(0, int(raw))
+    except ValueError as exc:
+        raise ValueError("AKINATOR_RATE_LIMIT_RPM must be an integer") from exc
+
+
+class _SlidingWindowRateLimiter:
+    """In-memory per-process rate limiter hashing client keys with an ephemeral salt."""
+
+    def __init__(self, limit_rpm: int, *, window_seconds: float = 60.0) -> None:
+        self._limit = limit_rpm
+        self._window = window_seconds
+        self._salt = secrets.token_bytes(16)
+        self._buckets: dict[str, deque[float]] = defaultdict(deque)
+        self._max_buckets = 4096
+
+    def _bucket_key(self, raw_key: str) -> str:
+        return hashlib.sha256(self._salt + raw_key.encode("utf-8", errors="replace")).hexdigest()[:24]
+
+    def allow(self, raw_key: str) -> bool:
+        if self._limit <= 0:
+            return True
+        now = time.monotonic()
+        cutoff = now - self._window
+        key = self._bucket_key(raw_key)
+        bucket = self._buckets[key]
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+        if len(bucket) >= self._limit:
+            return False
+        bucket.append(now)
+        if len(self._buckets) > self._max_buckets:
+            stale = [k for k, q in self._buckets.items() if not q or q[-1] <= cutoff]
+            for k in stale:
+                self._buckets.pop(k, None)
+        return True
+
+
 def _register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(GameNotFoundError)
     def _not_found(_request: Request, _exc: GameNotFoundError) -> JSONResponse:
@@ -296,6 +370,10 @@ def _register_exception_handlers(app: FastAPI) -> None:
             content={"detail": "Database is temporarily busy; please retry"},
         )
 
+    @app.exception_handler(DatabaseConfigurationError)
+    def _db_config_error(_request: Request, _exc: DatabaseConfigurationError) -> JSONResponse:
+        return JSONResponse(status_code=500, content={"detail": "Internal server configuration error"})
+
     @app.exception_handler(DatabaseError)
     def _db_error(_request: Request, _exc: DatabaseError) -> JSONResponse:
         return JSONResponse(status_code=500, content={"detail": "Internal database error"})
@@ -307,6 +385,9 @@ def create_app(
     uow_factory: Callable[[], UnitOfWork] | None = None,
     backend: BackendContainer | None = None,
     allow_production_db: bool = False,
+    cors_origins: Sequence[str] | None = None,
+    rate_limit_rpm: int | None = None,
+    max_body_bytes: int = MAX_REQUEST_BODY_BYTES,
 ) -> FastAPI:
     """Create a FastAPI instance wired to BackendContainer with core game routes."""
     if backend is not None:
@@ -315,14 +396,74 @@ def create_app(
     elif uow_factory is not None:
         container = build_backend(uow_factory)
         resolved_db_path = None
-    else:
+    elif db_path is not None:
         resolved_db_path = resolve_db_path(db_path, allow_production_db=allow_production_db)
         container = build_sqlite_backend(resolved_db_path)
+    else:
+        raw_storage = (os.environ.get("AKINATOR_STORAGE_BACKEND") or "").strip().lower()
+        if raw_storage == "turso" or is_production_env() or (raw_storage and raw_storage != "sqlite"):
+            container = build_backend_from_env(allow_production_db=allow_production_db)
+            resolved_db_path = None
+        else:
+            resolved_db_path = resolve_db_path(None, allow_production_db=allow_production_db)
+            container = build_sqlite_backend(resolved_db_path)
 
     app = FastAPI(title="Akinator Clone API", version="0.1.0")
     app.state.backend = container
     app.state.db_path = resolved_db_path
     _register_exception_handlers(app)
+
+    limiter = _SlidingWindowRateLimiter(resolve_rate_limit_rpm(rate_limit_rpm))
+
+    @app.middleware("http")
+    async def _guard_api_requests(request: Request, call_next: Callable[[Request], Any]) -> Any:
+        path = request.url.path
+        if path.startswith("/api/") and request.method != "OPTIONS":
+            content_len = request.headers.get("content-length")
+            if content_len is not None:
+                try:
+                    if int(content_len) > max_body_bytes:
+                        return JSONResponse(
+                            status_code=413,
+                            content={"detail": "Request payload too large"},
+                        )
+                except ValueError:
+                    return JSONResponse(
+                        status_code=400,
+                        content={"detail": "Invalid Content-Length header"},
+                    )
+            if request.method in ("POST", "PUT", "PATCH"):
+                body = await request.body()
+                if len(body) > max_body_bytes:
+                    return JSONResponse(
+                        status_code=413,
+                        content={"detail": "Request payload too large"},
+                    )
+
+            raw_fwd = (request.headers.get("x-forwarded-for") or "").strip()
+            if is_production_env() and raw_fwd:
+                client_key = raw_fwd.split(",")[-1].strip() or "unknown"
+            else:
+                client_key = request.client.host if request.client else "unknown"
+            if not limiter.allow(client_key):
+                return JSONResponse(
+                    status_code=429,
+                    headers={"Retry-After": "60"},
+                    content={"detail": "Too many requests; please wait a moment and retry"},
+                )
+        return await call_next(request)
+
+    # Register CORSMiddleware after _guard_api_requests so Starlette places it outermost
+    # and CORS headers are still attached to 400/413/429 short-circuit error responses.
+    allowed_origins = resolve_cors_origins(cors_origins)
+    if allowed_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=allowed_origins,
+            allow_credentials=False,
+            allow_methods=["GET", "POST", "OPTIONS"],
+            allow_headers=["Content-Type", "Accept"],
+        )
 
     @app.get("/health", response_model=HealthResponse)
     def health() -> HealthResponse:

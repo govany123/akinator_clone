@@ -5,7 +5,13 @@ venv/
 .env
 .env.*
 !.env.example
+!frontend/.env.example
 *.log
+
+# Frontend dependencies and build artifacts
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo
 
 # SQLite runtime sidecars
 *.db-wal

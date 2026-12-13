@@ -1,0 +1,28 @@
+services:
+  - type: web
+    name: akinator-api
+    runtime: python
+    plan: free
+    region: frankfurt
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn api:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.11.9"
+      - key: AKINATOR_ENV
+        value: production
+      - key: AKINATOR_STORAGE_BACKEND
+        value: turso
+      - key: TURSO_DATABASE_URL
+        sync: false
+      - key: TURSO_AUTH_TOKEN
+        sync: false
+      - key: AKINATOR_CORS_ORIGINS
+        sync: false
+      - key: TURSO_OP_TIMEOUT
+        value: "5.0"
+      - key: TURSO_TOTAL_TIMEOUT
+        value: "10.0"
+      - key: AKINATOR_RATE_LIMIT_RPM
+        value: "120"
